@@ -1,0 +1,11 @@
+/paibot-renderer
+/paibot-renderer-cuda
+*.o
+*.mp4
+*.bgra
+*.rgba
+*.depth
+*.txt
+*.glb
+.DS_Store
+__pycache__/
