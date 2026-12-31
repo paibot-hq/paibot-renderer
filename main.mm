@@ -8,8 +8,10 @@
 #include "projection.hpp"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <vector>
 #include <unistd.h>
 
@@ -28,6 +30,7 @@ static void fail(NSString *reason) {
 }
 
 #include "Optics-Nocturne/optics.hpp"
+#include "hq/hq.hpp"
 
 static Mesh upload(id<MTLDevice> gpu, const vector<Vertex>& vertices, const vector<uint32_t>& indices) {
     if (vertices.empty() || indices.empty()) fail(@"No triangles found");
@@ -39,13 +42,14 @@ static Mesh upload(id<MTLDevice> gpu, const vector<Vertex>& vertices, const vect
     return {vb, ib, indices.size()};
 }
 
-static Mesh loadOBJ(id<MTLDevice> gpu, NSString *path) {
+static Geometry readOBJ(NSString *path) {
     NSURL *url = [NSURL fileURLWithPath:path];
     if (![url.pathExtension.lowercaseString isEqualToString:@"obj"] ||
         ![[NSFileManager defaultManager] fileExistsAtPath:path]) fail(@"Expected an existing .obj file");
     MDLAsset *asset = [[MDLAsset alloc] initWithURL:url];
-    vector<Vertex> vertices;
-    vector<uint32_t> indices;
+    Geometry model;
+    auto& vertices = model.vertices;
+    auto& indices = model.indices;
     for (MDLMesh *mesh in [asset childObjectsOfClass:MDLMesh.class]) {
         if (![mesh vertexAttributeDataForAttributeNamed:MDLVertexAttributeNormal])
             [mesh addNormalsWithAttributeNamed:MDLVertexAttributeNormal creaseThreshold:0.5];
@@ -79,7 +83,15 @@ static Mesh loadOBJ(id<MTLDevice> gpu, NSString *path) {
     float size = simd_reduce_max(hi-lo);
     if (!(size > 0)) fail(@"Invalid model bounds");
     for (auto& v : vertices) v.position = (v.position-(hi+lo)*0.5f)*(3.f/size);
-    return upload(gpu,vertices,indices);
+    if (indices.empty()) fail(@"No triangles found");
+    return model;
+}
+
+static Geometry readModel(NSString *path, Materials *materials=nullptr) {
+    if (!path) return knot();
+    if ([path.pathExtension.lowercaseString isEqualToString:@"glb"])
+        return loadGLB(path.fileSystemRepresentation,true,materials);
+    return readOBJ(path);
 }
 
 struct Scene : World {
@@ -314,15 +326,11 @@ struct Scene : World {
             } catch (const std::exception& error) {
                 fail(@(error.what()));
             }
-        } else if ([[obj.pathExtension lowercaseString] isEqualToString:@"glb"]) {
+        } else {
             try {
-                auto model=loadGLB(obj.fileSystemRepresentation);
-                subject=upload(gpu,model.vertices,model.indices);
+                auto model = readModel(obj);
+                subject = upload(gpu,model.vertices,model.indices);
             } catch (const std::exception& e) { fail(@(e.what())); }
-        } else if (obj) subject = loadOBJ(gpu,obj);
-        else {
-            auto model = knot();
-            subject = upload(gpu,model.vertices,model.indices);
         }
         auto tile = column();
         tiles = upload(gpu,tile.vertices,tile.indices);
@@ -553,17 +561,28 @@ static void preview(Scene& scene, bool smoke) {
     [NSApp run];
 }
 
+static int integerArgument(const char *value, NSString *option) {
+    int number = 0;
+    const char *end = value+strlen(value);
+    auto parsed = std::from_chars(value,end,number);
+    if (parsed.ec!=std::errc{} || parsed.ptr!=end || value[0]=='-')
+        fail([NSString stringWithFormat:@"Expected a non-negative integer for %@",option]);
+    return number;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         bool gi = false, island = false;
         bool bench = false, smoke = false, plain = false, nyc = false, rt = false, photo = false, golden = false, coaster = false;
-        int frames = 0;
+        bool highQuality = false, hasStart = false, hasSamples = false;
+        int frames = 0, start = 0, sampleCount = 32;
         bool smooth = false, portrait = false, lensShot = false;
         int scale = 1;
         NSString *obj = nil;
         for (int i=1; i<argc; ++i) {
             NSString *arg = @(argv[i]);
-            if ([arg isEqualToString:@"--nocturne"]) lensShot = true;
+            if ([arg isEqualToString:@"--hq"]) highQuality = true;
+            else if ([arg isEqualToString:@"--nocturne"]) lensShot = true;
             else if ([arg isEqualToString:@"--bench"]) bench = true;
             else if ([arg isEqualToString:@"--smoke"]) smoke = true;
             else if ([arg isEqualToString:@"--plain"]) plain = true;
@@ -577,16 +596,48 @@ int main(int argc, const char **argv) {
             else if ([arg isEqualToString:@"--portrait"]) portrait=true;
             else if ([arg isEqualToString:@"--smooth"]) smooth = true;
             else if ([arg isEqualToString:@"--4k"]) scale = 2;
-            else if ([arg isEqualToString:@"--frames"] && i+1<argc) {
-                frames = atoi(argv[++i]);
+            else if ([arg isEqualToString:@"--samples"] && i+1<argc) {
+                hasSamples = true;
+                sampleCount = integerArgument(argv[++i],arg);
+                if (sampleCount<2 || sampleCount>1024 || sampleCount%2)
+                    fail(@"--samples must be even and between 2 and 1024");
+            } else if ([arg isEqualToString:@"--start"] && i+1<argc) {
+                hasStart = true;
+                start = integerArgument(argv[++i],arg);
+            } else if ([arg isEqualToString:@"--frames"] && i+1<argc) {
+                frames = integerArgument(argv[++i],arg);
                 if (frames <= 0) fail(@"Expected a positive frame count");
-            } else if ([arg.pathExtension.lowercaseString isEqualToString:@"glb"]) obj = arg;
-            else if ([arg.pathExtension.lowercaseString isEqualToString:@"obj"]) obj = arg;
-            else fail(@"Usage: ./paibot-renderer [model.glb | model.obj | --nyc | --photo | --coaster | --liberty | --dolly | --nocturne] [--rt | --gi] [--plain] [--bench | --frames N [--4k] [--portrait] [--smooth] | --smoke]");
+            } else if (![arg hasPrefix:@"--"] &&
+                       ([arg.pathExtension.lowercaseString isEqualToString:@"glb"] ||
+                        [arg.pathExtension.lowercaseString isEqualToString:@"obj"])) {
+                if (obj) fail(@"Choose a single model");
+                obj = arg;
+            } else {
+                fail(@"Usage: ./paibot-renderer [model.glb | model.obj | --nyc | --photo | --coaster | --liberty | --dolly | --nocturne] "
+                     "[--rt | --gi] [--plain] [--bench | --frames N [--4k] [--portrait] [--smooth] | --smoke]\n"
+                     "       ./paibot-renderer --hq --frames N [model.glb | model.obj] [--portrait] [--4k] [--samples S] [--start K]");
+            }
+        }
+        if (!highQuality && (hasSamples || hasStart)) fail(@"--samples and --start require --hq");
+        if (highQuality) {
+            if (!frames || bench || smoke || plain || nyc || golden || coaster || island || photo || rt || lensShot || smooth)
+                fail(@"Use --hq --frames N [model.glb | model.obj] [--portrait] [--4k] [--samples S] [--start K]");
+            if (start>=frames) fail(@"--start must be less than --frames");
         }
         auto gpu = MTLCreateSystemDefaultDevice();
         if (!gpu) fail(@"Metal GPU unavailable");
         fprintf(stderr,"%s\n",gpu.name.UTF8String);
+        if (highQuality) {
+            try {
+                Materials materials;
+                auto geometry = readModel(obj,&materials);
+                NSString *dir = NSProcessInfo.processInfo.arguments.firstObject.stringByDeletingLastPathComponent;
+                int w = width*scale, h = height*scale;
+                if (portrait) std::swap(w,h);
+                hq::render(gpu,geometry,materials,dir,hq::Options{w,h,frames,start,sampleCount});
+            } catch (const std::exception& e) { fail(@(e.what())); }
+            return 0;
+        }
         if (lensShot) {
             if (!frames || bench || smoke || plain || nyc || golden || coaster || island || photo || rt || obj)
                 fail(@"Use --nocturne --frames N [--portrait] [--4k] [--smooth]");

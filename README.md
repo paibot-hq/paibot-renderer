@@ -18,6 +18,22 @@ make
 
 The Objective-C++ backend uses Metal, MetalKit and Model I/O. On compatible Macs use `--rt` for city shadows and reflections, or `--gi` for the additional diffuse lighting bake in the sunset scenes. `--4k` doubles each output dimension during export.
 
+### Offline path tracing • macOS / Metal
+
+`--hq` requires a Mac with Metal ray tracing support. Render the built-in knot or supply one GLB or OBJ model. GLB materials use numeric factors for base color, metalness, roughness, emission and clearcoat.
+
+```sh
+bash export.sh knot.mp4 --hq
+bash export.sh model.mp4 --hq model.glb --samples 64 --frames 240 --portrait --4k
+./paibot-renderer --hq --frames 600 --start 120 > tail.bgra
+```
+
+The subject stands on wet concrete under a low evening sun, and the camera takes ten seconds for one slow oval around it. Light is path traced with up to seven bounces, filtered and graded. The same command always gives the same bytes on the same Mac.
+
+The renderer requires `--frames N`. The exporter defaults to 600 frames (10 seconds at 60 fps). `--samples S` sets samples per pixel (default 32, even values from 2 to 1024). `--start K` begins at zero-based frame K and writes through frame N−1, keeping the original timing.
+
+On a GPU timeout or error, the renderer prints `hq: resume at frame K` to stderr and exits with code 3. The exporter restarts at K and keeps the same FFmpeg process open. Three consecutive failures at the same frame, a missing or invalid resume index, or any other renderer error leave the export incomplete.
+
 ### NOCTURNE • macOS / Metal
 
 A ten-second camera-lens study. Render from the project root, with no city assets. A Metal compute kernel traces the glass interfaces and animates the iris. Portrait gets its own camera framing. The exporter writes silent video.
@@ -83,7 +99,15 @@ make
 wc -c frame.bgra
 ```
 
-One 1080p frame has 8,294,400 bytes. For a Blender Workbench comparison, see [performance](docs/PERFORMANCE.md).
+One 1080p frame has 8,294,400 bytes. On a Mac, these cover the `--hq` options, the export restart and the GLB material reader:
+
+```sh
+bash tests/hq_options.sh
+bash tests/export_resume.sh
+clang++ -std=c++17 tests/glb_materials.cpp -o /tmp/glb_materials && /tmp/glb_materials
+```
+
+For a Blender Workbench comparison, see [performance](docs/PERFORMANCE.md).
 
 ## License
 

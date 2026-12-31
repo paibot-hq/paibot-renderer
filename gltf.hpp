@@ -10,10 +10,42 @@
 #include "vendor/cgltf.h"
 
 namespace scene {
+struct Material {
+    float3 color{1,1,1};
+    float metallic=1, roughness=1;
+    float3 emission{0,0,0};
+    float clearcoat=0, clearcoatRoughness=0;
+};
+struct Materials {
+    vector<Material> list;
+    vector<uint32_t> triangle;
+};
+
 namespace glb {
 constexpr size_t vertexLimit = 12'000'000, indexLimit = 48'000'000;
 static void require(bool value, const char *reason) {
     if (!value) throw std::runtime_error(std::string("GLB: ")+reason);
+}
+
+static Material readMaterial(const cgltf_material& src) {
+    auto factor=[](float value) {
+        require(value>=0 && value<=1,"material factor outside [0,1]");
+        return value;
+    };
+    const auto& pbr=src.pbr_metallic_roughness;
+    float strength=src.has_emissive_strength ? src.emissive_strength.emissive_strength : 1.f;
+    require(std::isfinite(strength) && strength>=0,"invalid emissive strength");
+    Material m;
+    for (int i=0;i<3;++i) {
+        m.color[i]=factor(pbr.base_color_factor[i]);
+        m.emission[i]=factor(src.emissive_factor[i])*strength;
+    }
+    factor(pbr.base_color_factor[3]);
+    m.metallic=factor(pbr.metallic_factor);
+    m.roughness=factor(pbr.roughness_factor);
+    m.clearcoat=factor(src.clearcoat.clearcoat_factor);
+    m.clearcoatRoughness=factor(src.clearcoat.clearcoat_roughness_factor);
+    return m;
 }
 
 // Decode directly into the shared indexed vertex buffer. The default scene
@@ -86,7 +118,7 @@ static void append(Geometry& out, const cgltf_node& node, const cgltf_primitive&
 }
 } // namespace glb
 
-static Geometry loadGLB(const std::string& file, bool fit=true) {
+static Geometry loadGLB(const std::string& file, bool fit=true, Materials *materials=nullptr) {
     using glb::require;
     std::ifstream in(file,std::ios::binary|std::ios::ate);
     auto size=in.tellg();
@@ -106,6 +138,12 @@ static Geometry loadGLB(const std::string& file, bool fit=true) {
     auto active=data->scene ? data->scene : data->scenes;
     require(!active || active->nodes_count,"empty scene");
     Geometry result;
+    Materials decoded;
+    if (materials) {
+        decoded.list.reserve(data->materials_count);
+        for (size_t i=0;i<data->materials_count;++i)
+            decoded.list.push_back(glb::readMaterial(data->materials[i]));
+    }
     for (size_t i=0;i<data->nodes_count;++i) {
         const auto& node=data->nodes[i];
         if (!node.mesh) continue;
@@ -113,8 +151,16 @@ static Geometry loadGLB(const std::string& file, bool fit=true) {
         while (root->parent) root=root->parent;
         if (active && std::find(active->nodes,active->nodes+active->nodes_count,root)==active->nodes+active->nodes_count) continue;
         require(!node.skin && !node.mesh->weights_count,"bake deformation before export");
-        for (size_t j=0;j<node.mesh->primitives_count;++j)
-            glb::append(result,node,node.mesh->primitives[j]);
+        for (size_t j=0;j<node.mesh->primitives_count;++j) {
+            const auto& part=node.mesh->primitives[j];
+            glb::append(result,node,part);
+            if (materials) {
+                size_t index=part.material ? part.material-data->materials : data->materials_count;
+                if (index==decoded.list.size()) decoded.list.emplace_back();
+                // A primitive can lose degenerate faces while generating normals.
+                decoded.triangle.resize(result.indices.size()/3,uint32_t(index));
+            }
+        }
     }
     require(!result.indices.empty(),"no triangles found");
     float3 lo=result.vertices.front().position,hi=lo;
@@ -127,6 +173,7 @@ static Geometry loadGLB(const std::string& file, bool fit=true) {
     float sizeMax=std::max({span.x,span.y,span.z});
     require(sizeMax>0 && std::isfinite(sizeMax),"invalid bounds");
     if (fit) for (auto& v:result.vertices) v.position=(v.position-0.5f*(lo+hi))*(3.f/sizeMax);
+    if (materials) *materials=std::move(decoded);
     return result;
 }
 } // namespace scene

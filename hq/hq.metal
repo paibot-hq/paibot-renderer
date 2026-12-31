@@ -1,0 +1,873 @@
+// Path tracer for a single subject outdoors in evening light.
+// y is up and one unit is treated as one metre.
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace metal::raytracing;
+
+// Keep these structs in step with hq.hpp.
+struct Vertex { float3 position, normal; };
+
+struct Surface {
+    float4 base;      // rgb, roughness
+    float4 emission;  // rgb, metallic
+    float4 coat;      // clearcoat, clearcoat roughness, 1 for the built-in paint
+};
+
+struct Globals {
+    float4 sun, sunColor, sunX, sunY;
+    float4 eye[2], forward[2], right[2];  // shutter opening and closing
+    int2 size;
+    int frame;
+    float tanHalf, aperture, focus, ground, pixelAngle, exposure;
+};
+
+struct Job { int row, firstSample, samples, rows; };
+
+// Two half buffers (even and odd samples) let the filter measure the noise.
+struct Half {
+    packed_float3 color, albedo, normal;
+    float invDepth;
+};
+
+constant float PI = 3.14159265f;
+constant int skyWidth = 2048, skyHeight = 1024;
+constant int maxBounces = 7;
+constant float plainEnd = 420;
+
+// ---- small helpers
+
+static float sstep(float a, float b, float x) {
+    float t = saturate((x-a)/(b-a));
+    return t*t*(3-2*t);
+}
+static float maxOf(float3 v) { return max(v.x,max(v.y,v.z)); }
+static float luma(float3 v) { return dot(v,float3(.2126f,.7152f,.0722f)); }
+static float3 unit(float3 v) { return v/(length(v)+1e-20f); }
+
+// isfinite() may be folded away by fast math, so look at the exponent bits.
+static bool finiteBits(float v) { return (as_type<uint>(v)&0x7f800000u)!=0x7f800000u; }
+
+static uint hashInt(uint x) {
+    x ^= x>>16; x *= 0x7feb352du;
+    x ^= x>>15; x *= 0x846ca68bu;
+    return x^(x>>16);
+}
+
+struct Random {
+    uint state;
+    Random(int pixel, int sample, int frame) {
+        state = hashInt(uint(pixel)^hashInt(uint(sample)*0x9E3779B9u^hashInt(uint(frame)+77u)));
+    }
+    float next() {
+        uint s = state;
+        state = s*747796405u+2891336453u;
+        uint w = ((s>>((s>>28)+4))^s)*277803737u;
+        return float(((w>>22)^w)>>8)*(1.f/16777216.f);
+    }
+};
+
+// The first five numbers of a path (time, pixel, lens) follow an additive
+// recurrence with a random offset per pixel. Edges and defocus are then covered
+// evenly, which leaves far less grain than independent numbers.
+constant uint recurrence[5] = {3785032107u,3335640777u,2939605023u,2590590015u,2283013049u};
+
+struct Spread {
+    uint sample, key;
+    float at(int dimension) const {
+        uint v = hashInt(key+uint(dimension)*0x9E3779B9u)+sample*recurrence[dimension];
+        return float(v>>8)*(1.f/16777216.f);
+    }
+};
+
+// ---- noise
+
+static float lattice(int3 p) {
+    uint h = (uint(p.x)*73856093u)^(uint(p.y)*19349663u)^(uint(p.z)*83492791u);
+    return float(hashInt(h))*(1.f/4294967296.f);
+}
+
+static float valueNoise(float3 p) {
+    float3 cell = floor(p);
+    int3 i = int3(cell);
+    float3 w = p-cell;
+    w = w*w*w*(w*(w*6-15)+10);
+    float4 a(lattice(i),lattice(i+int3(0,1,0)),lattice(i+int3(0,0,1)),lattice(i+int3(0,1,1)));
+    float4 b(lattice(i+int3(1,0,0)),lattice(i+int3(1,1,0)),lattice(i+int3(1,0,1)),lattice(i+int3(1,1,1)));
+    float4 c = mix(a,b,w.x);
+    float2 d = mix(c.xz,c.yw,w.y);
+    return mix(d.x,d.y,w.z);
+}
+
+static float fbm(float3 p, int octaves) {
+    float amplitude = .5f, sum = 0, total = 0;
+    for (int i=0;i<octaves;++i) {
+        sum += amplitude*valueNoise(p);
+        total += amplitude;
+        amplitude *= .5f;
+        p = float3(p.y*1.6f+p.x*1.2f+7.1f,p.y*1.2f-p.x*1.6f+3.7f,p.z*2.03f+1.3f);
+    }
+    return sum/total;
+}
+
+static float3 noiseVector(float3 p) {
+    return float3(valueNoise(p),valueNoise(p+float3(31.4f,7.7f,2.1f)),valueNoise(p+float3(5.2f,41.3f,19.9f)))-.5f;
+}
+
+// Slope of a 2D value noise, for height fields.
+static float2 noiseSlope(float2 p, int seed) {
+    float2 cell = floor(p);
+    int2 i = int2(cell);
+    float2 f = p-cell;
+    float2 w = f*f*f*(f*(f*6-15)+10);
+    float2 dw = 30*f*f*(f*(f-2)+1);
+    float a = lattice(int3(i,seed)), b = lattice(int3(i+int2(1,0),seed));
+    float c = lattice(int3(i+int2(0,1),seed)), d = lattice(int3(i+int2(1,1),seed));
+    float k = a-b-c+d;
+    return dw*float2(b-a+k*w.y,c-a+k*w.x);
+}
+
+// Nearest points of a jittered grid: distance to the first, gap to the second
+// and a random number for the first. toFirst points from it to p.
+struct Cells { float first, gap, id; float2 toFirst; };
+
+static Cells cells(float2 p, int seed) {
+    int2 home = int2(floor(p));
+    float best = 1e9f, second = 1e9f;
+    Cells c = {0,0,0,0};
+    for (int j=-1;j<=1;++j) for (int i=-1;i<=1;++i) {
+        int2 at = home+int2(i,j);
+        float2 point = float2(at)+float2(lattice(int3(at,seed)),lattice(int3(at,seed+1)));
+        float d = length(p-point);
+        if (d<best) {
+            second = best;
+            best = d;
+            c.id = lattice(int3(at,seed+2));
+            c.toFirst = p-point;
+        } else second = min(second,d);
+    }
+    c.first = best;
+    c.gap = second-best;
+    return c;
+}
+
+// ---- sky: single scattering through a clear atmosphere, plus thin cloud
+
+constant float3 rayleigh(5.8e-6f,13.5e-6f,33.1e-6f);
+constant float3 ozone(1.95e-6f,5.64e-6f,.255e-6f);
+constant float mie = 1.35e-5f;
+constant float earth = 6360e3f, airTop = 6460e3f;
+
+static float exitDistance(float3 o, float3 d) {
+    float b = dot(o,d), q = b*b-(dot(o,o)-airTop*airTop);
+    return q<0 ? -1 : -b+sqrt(q);
+}
+
+static float ozoneAt(float h) { return max(0.f,1-fabs(h-25000)/15000); }
+
+static float3 opticalDepth(float3 o, float3 d, int steps) {
+    float dt = exitDistance(o,d)/steps;
+    float3 sum = 0;
+    for (int i=0;i<steps;++i) {
+        float h = max(length(o+d*((i+.5f)*dt))-earth,0.f);
+        sum += (rayleigh*exp(-h/8000)+mie*1.1f*exp(-h/1200)+ozone*ozoneAt(h))*dt;
+    }
+    return sum;
+}
+
+static float3 atmosphere(float3 d, float3 sun) {
+    float3 o(0,earth+200,0);
+    d.y = max(d.y,.002f);
+    d = unit(d);
+    constexpr int steps = 40;
+    float range = exitDistance(o,d);
+    float mu = dot(d,sun);
+    constexpr float g = .78f;
+    float phaseR = .0597f*(1+mu*mu);
+    float phaseM = .1194f*((1-g*g)*(1+mu*mu))/((2+g*g)*pow(1+g*g-2*g*mu,1.5f));
+    float3 light = 0, depth = 0;
+    float t0 = 0;
+    for (int i=0;i<steps;++i) {
+        float t1 = range*pow((i+1.f)/steps,2.2f), dt = t1-t0;
+        float3 p = o+d*((t0+t1)*.5f);
+        float h = max(length(p)-earth,0.f);
+        float3 scatterR = rayleigh*exp(-h/8000);
+        float scatterM = mie*exp(-h/1200);
+        float3 extinction = scatterR+scatterM*1.1f+ozone*ozoneAt(h);
+        depth += extinction*(dt*.5f);
+        float3 toEye = exp(-depth), toSun = exp(-opticalDepth(p,sun,8));
+        float3 multiple = (scatterR+scatterM)*float3(.150f,.152f,.158f)*(.35f+.65f*saturate(sun.y*3));
+        light += toEye*(toSun*(scatterR*phaseR+scatterM*phaseM)+multiple)*dt;
+        depth += extinction*(dt*.5f);
+        t0 = t1;
+    }
+    return light*21;
+}
+
+static float3 addCloud(float3 d, float3 clear, constant Globals& g) {
+    if (d.y<.012f) return clear;
+    float3 q = float3(d.x,d.z,0)/(d.y+.09f);
+    float warp = fbm(q*1.3f+float3(3,8,1),4);
+    float3 a = float3(q.x*.9f+q.y*.5f,(q.y-q.x*.4f)*3.1f,2)+float3(warp*2.2f,warp*3,0);
+    float cirrus = sstep(.42f,.70f,fbm(a*.9f,7))*sstep(.36f,.56f,fbm(q*.55f+float3(9,2,4),3));
+    float puffs = sstep(.49f,.63f,fbm(q*2.3f+float3(warp,1,7),6))*sstep(.50f,.64f,fbm(q*.42f+float3(1,5,3),3));
+    float mu = max(dot(d,g.sun.xyz),0.f);
+    float3 warm = g.sunColor.xyz*(.115f+.30f*pow(mu,6)+1.1f*pow(mu,40))+clear*.55f;
+    return mix(clear,warm,saturate(cirrus*.62f+puffs*.70f)*sstep(.012f,.09f,d.y));
+}
+
+static float3 skyTexel(device const float4* table, int x, int y) {
+    x = (x%skyWidth+skyWidth)%skyWidth;
+    return table[clamp(y,0,skyHeight-1)*skyWidth+x].xyz;
+}
+
+static float3 skyLookup(device const float4* table, float3 d) {
+    float x = (atan2(d.x,d.z)*(.5f/PI)+.5f)*skyWidth-.5f;
+    float y = (asin(clamp(d.y,-1.f,1.f))/PI+.5f)*skyHeight-.5f;
+    int i = int(floor(x)), j = int(floor(y));
+    float a = x-floor(x), b = y-floor(y);
+    return mix(mix(skyTexel(table,i,j),skyTexel(table,i+1,j),a),
+               mix(skyTexel(table,i,j+1),skyTexel(table,i+1,j+1),a),b);
+}
+
+// A distant tree line and hills in haze end the plain without a ruled horizon.
+// Behind the camera the trees stand closer and catch the sun. They are never
+// in the picture, but polished subjects need something to reflect.
+static float3 addTrees(float3 d, float3 sky, device const float4* clear, constant Globals& g) {
+    if (d.y>.26f) return sky;
+    float2 along = unit(float3(d.x,0,d.z)).xz;
+    float3 haze = skyLookup(clear,unit(float3(d.x,.035f,d.z)));
+    float facing = dot(along,unit(float3(g.forward[0].x,0,g.forward[0].z)).xz);
+    float close = sstep(.05f,-.55f,facing);
+    float hills = .006f+.026f*fbm(float3(along*2.3f,4),4);
+    float clumps = fbm(float3(along*9,9),3), crowns = fbm(float3(along*130,2),4);
+    float trees = .002f+.012f*sstep(.30f,.70f,clumps)+.007f*crowns;
+    trees += close*(.05f+.15f*sstep(.25f,.75f,fbm(float3(along*5,6),4)));
+    if (d.y<trees) {
+        float3 shade = mix(float3(.026f,.028f,.015f)*luma(haze),haze,.11f);
+        if (close<=0) return shade;
+        float leaves = fbm(float3(along*26,d.y*26),4);
+        float3 lit = float3(.050f,.052f,.018f)*g.sunColor.xyz*(.10f+.9f*sstep(.40f,.66f,leaves));
+        return mix(shade,lit,close*.8f);
+    }
+    if (d.y<hills) return mix(float3(.050f,.055f,.050f)*luma(haze),haze,.62f);
+    return sky;
+}
+
+// ---- surfaces
+
+struct Look {
+    float3 albedo, emission, normal;
+    float metallic, roughness, f0, coat, coatAlpha;
+};
+
+// One layer of a height field. It fades before it gets finer than a pixel.
+static float2 slopeLayer(float2 p, float footprint, float frequency, float strength, int seed) {
+    float keep = 1-sstep(.30f,1.1f,footprint*frequency);
+    return keep>0 ? noiseSlope(p*frequency,seed)*(strength*keep) : float2(0);
+}
+
+// Old concrete slabs after rain: exposed stones, cracks, damp stains and a few
+// shallow puddles. Further out they give way to a dry field.
+static Look groundLook(float3 p, float distance, float cosine, bool primary, constant Globals& g) {
+    Look s;
+    s.emission = 0;
+    s.metallic = 0;
+    s.f0 = .04f;
+    s.coat = 0;
+    s.coatAlpha = .004f;
+    float3 q(p.x,p.z,0);
+
+    float broad = fbm(q*.31f+float3(4,2,1),4);
+    float mid = fbm(q*1.7f+float3(1,7,3),5);
+    float fine = fbm(q*13+float3(5,1,8),4);
+
+    constexpr float slab = 3.6f;
+    float2 tile = p.xz/slab+float2(.37f,.21f);
+    int2 id = int2(floor(tile));
+    float2 edge = min(fract(tile),1-fract(tile))*slab;
+    float joint = min(edge.x,edge.y)+.004f*(fine-.5f);
+
+    float3 color = float3(.180f,.184f,.172f)*(.66f+.68f*mid)*(.62f+.76f*fine);
+    color *= .84f+.32f*lattice(int3(id,3));
+    s.roughness = .80f;
+
+    // The surface is a height field. Each layer fades before it gets finer than a pixel.
+    float footprint = distance*g.pixelAngle/max(cosine,.05f);
+    float2 slope = 0;
+    if (primary) {
+        slope += slopeLayer(p.xz,footprint,1.3f,.012f,11);
+        slope += slopeLayer(p.xz,footprint,8,.030f,12);
+        slope += slopeLayer(p.xz,footprint,41,.070f,13);
+        slope += slopeLayer(p.xz,footprint,140,.090f,14);
+        // Worn areas show the stones in the mix.
+        float worn = sstep(.44f,.60f,fbm(q*.9f+float3(2,9,6),4));
+        constexpr float stones = 62;
+        float seen = 1-sstep(.35f,1.3f,footprint*stones);
+        if (seen>0) {
+            Cells c = cells(p.xz*stones,21);
+            float shape = 1-sstep(.30f,.44f,c.first);
+            float stone = shape*step(.42f,c.id)*seen*(.25f+.75f*worn);
+            float3 tint = mix(float3(.085f,.080f,.076f),float3(.36f,.33f,.28f),fract(c.id*37.7f));
+            color = mix(color,tint,stone*.62f);
+            slope += c.toFirst*(stone*.30f);
+            color *= 1-.34f*seen*worn*sstep(.40f,.62f,c.first);
+        }
+    }
+    // Long cracks that wander between the joints, only in some slabs.
+    float2 bent = p.xz+.16f*(float2(fbm(q*2.6f,4),fbm(q*2.6f+float3(9,4,2),4))-.5f)*2;
+    float gap = cells(bent*.42f,31).gap/.42f;
+    float broken = sstep(.45f,.62f,fbm(q*.45f+float3(7,3,2),3));
+    float crack = broken*(1-sstep(.002f,.007f,gap+.004f*(fine-.4f)));
+    float groove = max(1-sstep(.005f,.010f,joint),crack);
+    color *= 1-.24f*(1-sstep(.010f,.05f,joint))*(.4f+fine);
+    color *= 1-.18f*broken*(1-sstep(.0f,.05f,gap));
+
+    float stain = fbm(q*.8f+float3(broad*1.5f,3,8),5);
+    color *= 1-.38f*sstep(.52f,.64f,stain);
+
+    // Water settles in the low places and darkens a rim around them.
+    float level = broad+.16f*(mid-.5f)+.030f*(fine-.5f)+.078f*sstep(3,14,length(p.xz));
+    float damp = 1-sstep(.415f,.475f,level);
+    float water = 1-sstep(.398f,.410f,level);
+    color *= mix(1.f,.46f,damp);
+    s.roughness = mix(s.roughness,.42f,damp);
+    slope *= mix(1.f,.55f,damp);
+    color *= mix(1.f,.16f,groove);
+    s.roughness = mix(s.roughness,.9f,groove);
+    color *= mix(1.f,.72f,water);
+    s.roughness = mix(s.roughness,.045f,water);
+    s.f0 = mix(s.f0,.021f,water);
+    slope *= 1-water;
+    if (primary && water>0) slope += .0022f*noiseSlope(p.xz*3.1f,17)*water;
+
+    float field = sstep(62,84,length(p.xz)+30*(broad-.5f));
+    if (field>0) {
+        float3 grass = mix(float3(.046f,.060f,.022f),float3(.088f,.088f,.040f),sstep(.35f,.65f,fbm(q*.05f,4)));
+        color = mix(color,grass*(.6f+.8f*mid),field);
+        s.roughness = mix(s.roughness,.95f,field);
+        slope *= 1-field;
+    }
+    s.albedo = color;
+    s.normal = unit(float3(-slope.x,1,-slope.y));
+    return s;
+}
+
+static Look subjectLook(Surface m, float3 p, float3 n, bool primary) {
+    Look s;
+    s.albedo = m.base.xyz;
+    s.roughness = m.base.w;
+    s.emission = m.emission.xyz;
+    s.metallic = m.emission.w;
+    s.f0 = .04f;
+    s.coat = m.coat.x;
+    s.coatAlpha = max(m.coat.y*m.coat.y,.004f);
+    s.normal = n;
+    float dust = sstep(.40f,.72f,fbm(p*3.1f,5))*sstep(-.1f,.8f,n.y);
+    constexpr float3 dustColor(.34f,.28f,.20f);
+    if (m.coat.z>0) {
+        // Sprayed paint: a faint orange peel in the lacquer and a little dust.
+                s.albedo = mix(s.albedo,dustColor,.008f+.05f*dust);
+        s.coat *= 1-.35f*dust;
+        if (primary) s.normal = unit(n+noiseVector(p*26)*.010f);
+        return s;
+    }
+    // Loaded materials keep their colour. Only rough ones get visible wear.
+    float rough = s.roughness*(1-s.metallic);
+    float cloudy = fbm(p*2.1f+float3(3,1,6),5);
+    float speck = primary ? fbm(p*46,3) : .5f;
+    s.albedo *= 1+rough*(.44f*(cloudy-.5f)+.30f*(speck-.5f));
+    s.albedo = min(mix(s.albedo,s.albedo*float3(1.02f,.95f,.84f),rough*dust*.6f),1.f);
+    s.roughness = clamp(s.roughness+.16f*(cloudy-.5f)*s.roughness,.05f,1.f);
+    if (primary) s.normal = unit(n+(noiseVector(p*70)*.16f+noiseVector(p*21)*.07f)*rough*rough);
+    return s;
+}
+
+// ---- reflection: GGX over diffuse, with an optional clear coat
+
+static float ggx(float nh, float a) {
+    float a2 = a*a, d = nh*nh*(a2-1)+1;
+    return a2/(PI*d*d);
+}
+static float smith(float nv, float a) {
+    float a2 = a*a;
+    return 2*nv/(nv+sqrt(a2+(1-a2)*nv*nv));
+}
+static float pow5(float c) {
+    float q = 1-saturate(c), r = q*q;
+    return r*r*q;
+}
+static float3 fresnel(float3 f, float c) { return f+(1-f)*pow5(c); }
+
+static void basis(float3 n, thread float3& x, thread float3& y) {
+    float s = n.z>=0 ? 1.f : -1.f;
+    float k = -1/(s+n.z), c = n.x*n.y*k;
+    x = float3(1+s*n.x*n.x*k,s*c,-s*n.x);
+    y = float3(c,s+n.y*n.y*k,-n.y);
+}
+
+struct Reflection {
+    Look s;
+    float3 out, f0;
+    float nv, alpha, pickSpecular, pickCoat;
+
+    Reflection(Look look, float3 o) : s(look), out(o) {
+        nv = max(dot(s.normal,o),.02f);
+        f0 = mix(float3(s.f0),s.albedo,s.metallic);
+        alpha = max(s.roughness*s.roughness,.003f);
+        float specular = luma(fresnel(f0,nv)), diffuse = luma(s.albedo)*(1-s.metallic);
+        pickSpecular = clamp(specular/(specular+diffuse+1e-4f),.1f,.95f);
+        pickCoat = s.coat>0 ? clamp(.04f+.96f*pow5(nv),.1f,.7f)*s.coat : 0;
+    }
+
+    // Reflected fraction times cosine in xyz, sampling density in w.
+    float4 evaluate(float3 i) const {
+        float nl = dot(s.normal,i);
+        if (nl<=0) return 0;
+        float3 h = unit(i+out);
+        float nh = max(dot(s.normal,h),0.f), vh = max(dot(out,h),0.f);
+        float d = ggx(nh,alpha), gv = smith(nv,alpha);
+        float3 total = fresnel(f0,vh)*(d*smith(nl,alpha)*gv/(4*nv));
+        total += s.albedo*((1-s.metallic)*(1-max(f0.x,0.f)*.5f)*nl/PI);
+        float density = pickSpecular*d*gv/(4*nv)+(1-pickSpecular)*nl/PI;
+        if (s.coat>0) {
+            float dc = ggx(nh,s.coatAlpha), gc = smith(nv,s.coatAlpha);
+            float fc = (.04f+.96f*pow5(vh))*s.coat;
+            total = total*(1-fc)+fc*dc*smith(nl,s.coatAlpha)*gc/(4*nv);
+            density = density*(1-pickCoat)+pickCoat*dc*gc/(4*nv);
+        }
+        return float4(total,density);
+    }
+
+    float3 sample(thread Random& random, thread float3& weight) const {
+        float3 x, y;
+        basis(s.normal,x,y);
+        float pick = random.next(), a = -1;
+        if (pick<pickCoat) a = s.coatAlpha;
+        else if ((pick-pickCoat)/(1-pickCoat)<pickSpecular) a = alpha;
+        float3 i;
+        if (a>0) {
+            // Visible normals, sampled as a spherical cap.
+            float3 v(dot(out,x),dot(out,y),nv);
+            float3 vh = unit(float3(a*v.x,a*v.y,v.z));
+            float u1 = random.next(), u2 = random.next();
+            float phi = 2*PI*u1, z = (1-u2)*(1+vh.z)-vh.z;
+            float r = sqrt(saturate(1-z*z));
+            float3 h = float3(r*cos(phi),r*sin(phi),z)+vh;
+            h = unit(float3(a*h.x,a*h.y,max(h.z,1e-6f)));
+            float3 hw = x*h.x+y*h.y+s.normal*h.z;
+            i = hw*(2*dot(out,hw))-out;
+        } else {
+            float u = random.next(), phi = 2*PI*random.next(), r = sqrt(u);
+            i = x*(r*cos(phi))+y*(r*sin(phi))+s.normal*sqrt(1-u);
+        }
+        float4 e = evaluate(i);
+        weight = e.w>1e-9f ? e.xyz/e.w : float3(0);
+        return i;
+    }
+};
+
+// ---- what a ray meets
+
+struct Scene {
+    primitive_acceleration_structure shape;
+    device const Vertex* vertices;
+    device const packed_uint3* triangles;
+    device const uint* surfaceOf;
+    device const Surface* surfaces;
+    device const float4* sky;    // with cloud
+    device const float4* clear;  // without
+};
+
+struct Hit {
+    bool found, onGround;
+    float distance;
+    float3 point, normal, face;
+    float3 start;  // where the next ray leaves from
+    uint surface;
+};
+
+static float groundDistance(float3 o, float3 d, float nearest, constant Globals& g) {
+    if (d.y>=0) return INFINITY;
+    float t = (g.ground-o.y)/d.y;
+    // The plain stops at the trees. Beyond them it would be a bright line of haze.
+    return t>nearest && t<plainEnd ? t : INFINITY;
+}
+
+// How far below the tangent plane of a vertex the flat triangle lies here.
+static float3 sag(float3 point, Vertex v, float side) {
+    float3 n = v.normal*side;
+    return n*min(dot(point-v.position,n),0.f);
+}
+
+struct Nearest { float distance; uint triangle; float2 uv; };
+
+// Metal does not build the same tree every time. A ray through a shared edge
+// meets two triangles at one distance, and the tree decides which one comes
+// back. Take the lowest index, so that a restarted export repeats its frames.
+static Nearest settleTie(thread const Scene& scene, float3 o, float3 d, Nearest found) {
+    intersection_params params;
+    params.assume_geometry_type(geometry_type::triangle);
+    params.force_opacity(forced_opacity::non_opaque);
+    intersection_query<triangle_data> query;
+    query.reset(ray(o,d,found.distance*(1-1e-6f),found.distance*(1+1e-6f)),scene.shape,params);
+    while (query.next()) {
+        uint triangle = query.get_candidate_primitive_id();
+        if (query.get_candidate_triangle_distance()==found.distance && triangle<found.triangle) {
+            found.triangle = triangle;
+            found.uv = query.get_candidate_triangle_barycentric_coord();
+        }
+    }
+    return found;
+}
+
+static Hit trace(thread const Scene& scene, float3 o, float3 d, float nearest, constant Globals& g) {
+    intersector<triangle_data> search;
+    search.assume_geometry_type(geometry_type::triangle);
+    search.force_opacity(forced_opacity::opaque);
+    auto found = search.intersect(ray(o,d,nearest,INFINITY),scene.shape);
+    Hit hit;
+    hit.found = false;
+    hit.onGround = false;
+    hit.surface = 0;
+    float plane = groundDistance(o,d,nearest,g);
+    bool subject = found.type!=intersection_type::none;
+    if (!subject && plane==INFINITY) return hit;
+    hit.found = true;
+    if (!subject || plane<found.distance) {
+        hit.onGround = true;
+        hit.distance = plane;
+        hit.point = o+d*plane;
+        hit.point.y = g.ground;
+        hit.normal = hit.face = float3(0,1,0);
+        hit.start = hit.point+hit.face*(2e-4f+plane*2e-6f);
+        return hit;
+    }
+    Nearest nearestHit = settleTie(scene,o,d,{found.distance,found.primitive_id,found.triangle_barycentric_coord});
+    hit.distance = nearestHit.distance;
+    uint3 index = uint3(scene.triangles[nearestHit.triangle]);
+    Vertex a = scene.vertices[index.x], b = scene.vertices[index.y], c = scene.vertices[index.z];
+    float2 uv = nearestHit.uv;
+    float w = 1-uv.x-uv.y;
+    hit.point = a.position*w+b.position*uv.x+c.position*uv.y;
+    hit.surface = scene.surfaceOf[nearestHit.triangle];
+    float3 face = unit(cross(b.position-a.position,c.position-a.position));
+    if (dot(face,d)>0) face = -face;
+    float3 normal = unit(a.normal*w+b.normal*uv.x+c.normal*uv.y);
+    float side = dot(normal,face)<0 ? -1.f : 1.f;
+    hit.normal = normal*side;
+    hit.face = face;
+    // Leave from the smooth surface that the normals describe instead of the
+    // flat triangle, which would cast faceted shadows near the terminator.
+    float3 lifted = hit.point-sag(hit.point,a,side)*w-sag(hit.point,b,side)*uv.x-sag(hit.point,c,side)*uv.y;
+    hit.start = lifted+face*(2e-4f+hit.distance*2e-6f);
+    return hit;
+}
+
+static bool blocked(thread const Scene& scene, float3 o, float3 d, float nearest, constant Globals& g) {
+    if (groundDistance(o,d,nearest,g)<INFINITY) return true;
+    intersector<triangle_data> search;
+    search.assume_geometry_type(geometry_type::triangle);
+    search.force_opacity(forced_opacity::opaque);
+    search.accept_any_intersection(true);
+    return search.intersect(ray(o,d,nearest,INFINITY),scene.shape).type!=intersection_type::none;
+}
+
+// ---- one light path
+
+static float tent(float u) {
+    u *= 2;
+    return u<1 ? sqrt(u)-1 : 1-sqrt(2-u);
+}
+
+static float3 sunDirection(thread Random& random, constant Globals& g) {
+    float a = 2*PI*random.next(), r = sqrt(random.next())*.0075f;
+    return unit(g.sun.xyz+g.sunX.xyz*(r*cos(a))+g.sunY.xyz*(r*sin(a)));
+}
+
+static float3 limited(float3 value, float limit) {
+    float k = maxOf(value);
+    return k>limit ? value*(limit/k) : value;
+}
+
+struct Path { float3 color, albedo, normal; float depth; };
+
+static Path follow(int2 pixel, Spread spread, thread Random& random, thread const Scene& scene, constant Globals& g) {
+    float t = spread.at(0);
+    float3 eye = mix(g.eye[0].xyz,g.eye[1].xyz,t);
+    float3 forward = unit(mix(g.forward[0].xyz,g.forward[1].xyz,t));
+    float3 right = unit(mix(g.right[0].xyz,g.right[1].xyz,t));
+    float3 up = unit(cross(right,forward));
+    float2 size = float2(g.size);
+    float jx = tent(spread.at(1)), jy = tent(spread.at(2));
+    float px = ((pixel.x+.5f+jx*.8f)/size.x*2-1)*g.tanHalf*size.x/size.y;
+    float py = (1-(pixel.y+.5f+jy*.8f)/size.y*2)*g.tanHalf;
+    float lens = sqrt(spread.at(3))*g.aperture, turn = 2*PI*spread.at(4);
+    float3 offset = right*(lens*cos(turn))+up*(lens*sin(turn));
+    float3 o = eye+offset;
+    float3 d = unit((forward+right*px+up*py)*g.focus-offset);
+
+    Path path = {float3(0),float3(1),float3(0),1e6f};
+    float3 throughput = 1;
+    float nearest = .02f;
+    for (int bounce=0;bounce<maxBounces;++bounce) {
+        Hit hit = trace(scene,o,d,nearest,g);
+        if (!hit.found) {
+            float3 light;
+            if (bounce==0) {
+                light = addTrees(d,addCloud(d,skyLookup(scene.clear,d),g),scene.clear,g);
+                if (dot(d,g.sun.xyz)>.99995f) light += g.sunColor.xyz*40;
+                path.color += light;
+            } else {
+                light = addTrees(d,skyLookup(scene.sky,d),scene.clear,g);
+                path.color += limited(throughput*light,12);
+            }
+            break;
+        }
+        if (hit.onGround && hit.distance>30) {
+            // Air between the eye and the far field.
+            float3 clear = exp(-hit.distance/11500*float3(.85f,1,1.22f));
+            path.color += throughput*skyLookup(scene.clear,unit(float3(d.x,.035f,d.z)))*(1-clear)*.8f;
+            throughput *= clear;
+        }
+        Look look = hit.onGround ? groundLook(hit.point,hit.distance,-d.y,bounce==0,g)
+                                 : subjectLook(scene.surfaces[hit.surface],hit.point,hit.normal,bounce==0);
+        if (dot(look.normal,-d)<.01f) look.normal = unit(look.normal-d*(dot(look.normal,d)+.02f));
+        if (bounce==0) {
+            path.albedo = look.albedo+.02f;
+            path.normal = look.normal;
+            path.depth = hit.distance;
+        }
+        float3 glow = throughput*look.emission;
+        path.color += bounce ? min(glow,float3(6)) : glow;
+
+        Reflection surface(look,-d);
+        nearest = 1e-4f+hit.distance*1e-6f;
+        float3 sun = sunDirection(random,g);
+        if (dot(hit.normal,sun)>0) {
+            float3 f = surface.evaluate(sun).xyz;
+            if (maxOf(f)>0 && !blocked(scene,hit.start,sun,nearest,g))
+                path.color += limited(throughput*f*g.sunColor.xyz,bounce ? 6 : 160);
+        }
+
+        float3 weight;
+        float3 next = surface.sample(random,weight);
+        if (dot(next,hit.normal)<=0) break;
+        throughput *= weight;
+        if (bounce>1) {
+            float keep = min(.95f,maxOf(throughput));
+            if (random.next()>keep) break;
+            throughput /= keep;
+        }
+        if (maxOf(throughput)<1e-4f) break;
+        o = hit.start;
+        d = next;
+    }
+    if (!finiteBits(path.color.x+path.color.y+path.color.z) || maxOf(path.color)>1e6f) path.color = 0;
+    return path;
+}
+
+// ---- kernels
+
+kernel void sunlight(device float4& color [[buffer(0)]], constant Globals& g [[buffer(1)]]) {
+    float3 seen = exp(-opticalDepth(float3(0,earth+200,0),g.sun.xyz,64));
+    color = float4(seen*21*float3(1.16f,.97f,.68f),0);
+}
+
+kernel void skyTable(device float4* sky [[buffer(0)]], constant Globals& g [[buffer(1)]],
+                     constant Job& job [[buffer(2)]], device float4* clear [[buffer(3)]],
+                     uint2 id [[thread_position_in_grid]]) {
+    int2 p(id.x,int(id.y)+job.row);
+    float elevation = ((p.y+.5f)/skyHeight-.5f)*PI, azimuth = ((p.x+.5f)/skyWidth-.5f)*2*PI;
+    float3 d(sin(azimuth)*cos(elevation),sin(elevation),cos(azimuth)*cos(elevation));
+    float3 s = atmosphere(d,g.sun.xyz);
+    int i = p.y*skyWidth+p.x;
+    clear[i] = float4(d.y<0 ? s*float3(.42f,.40f,.38f) : s,0);
+    sky[i] = d.y<0 ? clear[i] : float4(addCloud(d,s,g),0);
+}
+
+kernel void tracePaths(primitive_acceleration_structure shape [[buffer(0)]],
+                       constant Globals& g [[buffer(1)]], constant Job& job [[buffer(2)]],
+                       device const Vertex* vertices [[buffer(3)]],
+                       device const packed_uint3* triangles [[buffer(4)]],
+                       device const uint* surfaceOf [[buffer(5)]],
+                       device const Surface* surfaces [[buffer(6)]],
+                       device const float4* sky [[buffer(7)]], device const float4* clear [[buffer(8)]],
+                       device Half* halves [[buffer(9)]],
+                       uint2 id [[thread_position_in_grid]]) {
+    int2 pixel(id.x,int(id.y)+job.row);
+    int index = pixel.y*g.size.x+pixel.x;
+    Scene scene = {shape,vertices,triangles,surfaceOf,surfaces,sky,clear};
+    float3 color[2] = {0,0}, albedo[2] = {0,0}, normal[2] = {0,0};
+    float invDepth[2] = {0,0};
+    for (int s=job.firstSample;s<job.firstSample+job.samples;++s) {
+        Random random(index,s,g.frame);
+        Spread spread = {uint(s),hashInt(uint(index)^hashInt(uint(g.frame)+191u))};
+        Path path = follow(pixel,spread,random,scene,g);
+        int k = s&1;
+        color[k] += path.color;
+        albedo[k] += path.albedo;
+        normal[k] += path.normal;
+        invDepth[k] += 1/path.depth;
+    }
+    for (int k=0;k<2;++k) {
+        device Half& h = halves[index*2+k];
+        bool first = job.firstSample==0;
+        h.color = (first ? float3(0) : float3(h.color))+color[k];
+        h.albedo = (first ? float3(0) : float3(h.albedo))+albedo[k];
+        h.normal = (first ? float3(0) : float3(h.normal))+normal[k];
+        h.invDepth = (first ? 0 : h.invDepth)+invDepth[k];
+    }
+}
+
+// ---- noise filter: compare small patches, weigh each half by the other
+
+constant float darkest = .02f;
+
+kernel void filterPrepare(device Half* halves [[buffer(0)]], constant Globals& g [[buffer(1)]],
+                          constant Job& job [[buffer(2)]], device packed_float3* light [[buffer(3)]],
+                          device packed_float3* variance [[buffer(4)]],
+                          uint2 id [[thread_position_in_grid]]) {
+    int i = (int(id.y)+job.row)*g.size.x+int(id.x);
+    float k = 2.f/job.samples;
+    float3 demodulated[2];
+    for (int j=0;j<2;++j) {
+        device Half& h = halves[i*2+j];
+        h.color = float3(h.color)*k;
+        h.albedo = float3(h.albedo)*k;
+        h.normal = float3(h.normal)*k;
+        h.invDepth *= k;
+        demodulated[j] = float3(h.color)/max(float3(h.albedo),darkest);
+        light[i*2+j] = demodulated[j];
+    }
+    float3 d = demodulated[0]-demodulated[1];
+    variance[i] = d*d*.5f;
+}
+
+kernel void filterVariance(device const packed_float3* variance [[buffer(0)]], constant Globals& g [[buffer(1)]],
+                           constant Job& job [[buffer(2)]], device packed_float3* smoothed [[buffer(3)]],
+                           uint2 id [[thread_position_in_grid]]) {
+    int2 p(id.x,int(id.y)+job.row);
+    int2 lo = max(p-2,0), hi = min(p+2,g.size-1);
+    float3 sum = 0;
+    for (int y=lo.y;y<=hi.y;++y)
+        for (int x=lo.x;x<=hi.x;++x) sum += float3(variance[y*g.size.x+x]);
+    int2 span = hi-lo+1;
+    smoothed[p.y*g.size.x+p.x] = sum/(span.x*span.y);
+}
+
+struct Feature { float3 albedo, normal; float invDepth; };
+
+static Feature featureAt(device const Half* halves, int i) {
+    device const Half& a = halves[i*2];
+    device const Half& b = halves[i*2+1];
+    return {(float3(a.albedo)+float3(b.albedo))*.5f,(float3(a.normal)+float3(b.normal))*.5f,
+            (a.invDepth+b.invDepth)*.5f};
+}
+
+kernel void filterLight(device const Half* halves [[buffer(0)]], constant Globals& g [[buffer(1)]],
+                        constant Job& job [[buffer(2)]], device const packed_float3* light [[buffer(3)]],
+                        device const packed_float3* variance [[buffer(4)]],
+                        device packed_float3* result [[buffer(5)]],
+                        uint2 id [[thread_position_in_grid]]) {
+    int w = g.size.x;
+    int2 p(id.x,int(id.y)+job.row);
+    int c = p.y*w+p.x;
+    Feature here = featureAt(halves,c);
+    float3 sum[2] = {0,0};
+    float total[2] = {0,0};
+    constexpr int reach = 6;
+    for (int j=-reach;j<=reach;++j) for (int i=-reach;i<=reach;++i) {
+        int2 q = p+int2(i,j);
+        if (any(q<0) || any(q>=g.size)) continue;
+        int at = q.y*w+q.x;
+        Feature there = featureAt(halves,at);
+        float3 dn = here.normal-there.normal, da = here.albedo-there.albedo;
+        float z = here.invDepth, dz = z-there.invDepth;
+        float feature = dot(dn,dn)/.02f+dot(da,da)/.006f+dz*dz/(z*z*.0025f+1e-10f);
+        if (feature>6) continue;
+        float2 gap = 0;
+        int count = 0;
+        for (int v=-1;v<=1;++v) for (int u=-1;u<=1;++u) {
+            int2 a = p+int2(u,v), b = q+int2(u,v);
+            if (any(a<0) || any(b<0) || any(a>=g.size) || any(b>=g.size)) continue;
+            int m = a.y*w+a.x, n = b.y*w+b.x;
+            float3 vm = variance[m], vn = variance[n];
+            float3 expected = vm+min(vm,vn), scale = 1/((vm+vn)*.45f+1e-5f);
+            for (int k=0;k<2;++k) {
+                float3 d = float3(light[m*2+k])-float3(light[n*2+k]);
+                gap[k] += dot(d*d-expected,scale);
+            }
+            ++count;
+        }
+        for (int k=0;k<2;++k) {
+            float weight = exp(-max(0.f,gap[k]/(3*count))-feature);
+            sum[k] += float3(light[at*2+1-k])*weight;
+            total[k] += weight;
+        }
+    }
+    result[c] = (sum[0]/total[0]+sum[1]/total[1])*.5f*max(here.albedo,darkest);
+}
+
+// ---- finish: glow, exposure, film curve, darker corners, grain
+
+struct Blur { int2 size; float sigma; int vertical; };
+
+kernel void shrink(device const packed_float3* image [[buffer(0)]], constant Globals& g [[buffer(1)]],
+                   device packed_float3* small [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {
+    int width = g.size.x/4;
+    float3 sum = 0;
+    for (int y=0;y<4;++y) for (int x=0;x<4;++x)
+        sum += limited(float3(image[(int(id.y)*4+y)*g.size.x+int(id.x)*4+x]),30);
+    small[int(id.y)*width+int(id.x)] = sum/16;
+}
+
+kernel void blur(device const packed_float3* from [[buffer(0)]], constant Blur& b [[buffer(1)]],
+                 device packed_float3* to [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {
+    int2 p = int2(id), axis = b.vertical ? int2(0,1) : int2(1,0);
+    int reach = int(ceil(b.sigma*2.6f));
+    float3 sum = 0;
+    float total = 0;
+    for (int i=-reach;i<=reach;++i) {
+        int2 q = clamp(p+axis*i,int2(0),b.size-1);
+        float weight = exp(-i*i/(2*b.sigma*b.sigma));
+        sum += float3(from[q.y*b.size.x+q.x])*weight;
+        total += weight;
+    }
+    to[p.y*b.size.x+p.x] = sum/total;
+}
+
+// Fit of the ACES reference and output transforms by Stephen Hill (MIT).
+static float3 filmCurve(float3 c) {
+    float3 a(dot(c,float3(.59719f,.35458f,.04823f)),
+             dot(c,float3(.07600f,.90834f,.01566f)),
+             dot(c,float3(.02840f,.13383f,.83777f)));
+    a = (a*(a+.0245786f)-.000090537f)/(a*(.983729f*a+.432951f)+.238081f);
+    return float3(dot(a,float3(1.60475f,-.53108f,-.07367f)),
+                  dot(a,float3(-.10208f,1.10813f,-.00605f)),
+                  dot(a,float3(-.00327f,-.07276f,1.07602f)));
+}
+
+static float3 enlarge(device const packed_float3* b, int width, int2 i, int2 j, float2 f) {
+    return mix(mix(float3(b[i.y*width+i.x]),float3(b[i.y*width+j.x]),f.x),
+               mix(float3(b[j.y*width+i.x]),float3(b[j.y*width+j.x]),f.x),f.y);
+}
+
+kernel void develop(device const packed_float3* image [[buffer(0)]], constant Globals& g [[buffer(1)]],
+                    device const packed_float3* tight [[buffer(2)]], device const packed_float3* wide [[buffer(3)]],
+                    device uchar4* pixels [[buffer(4)]], uint2 id [[thread_position_in_grid]]) {
+    int2 p = int2(id), small = g.size/4;
+    float2 at = clamp((float2(p)+.5f)/4-.5f,0.f,float2(small)-1.001f);
+    int2 i = int2(at), j = min(i+1,small-1);
+    float2 f = at-float2(i);
+    int index = p.y*g.size.x+p.x;
+    float3 c = mix(float3(image[index]),enlarge(tight,small.x,i,j,f)*.55f+enlarge(wide,small.x,i,j,f)*.45f,.080f);
+    c *= g.exposure*float3(.985f,1,.90f);
+    float2 corner = (float2(p)+.5f)/float2(g.size)-.5f;
+    c *= 1-.42f*dot(corner,corner);
+    c = pow(saturate(filmCurve(c)),1/2.2f);
+    // A new pattern for every frame.
+    float grain = (lattice(int3(p,2*g.frame+7))+lattice(int3(p,2*g.frame+8))-1)*.012f;
+    uint3 v = uint3(saturate(c+grain)*255+.5f);
+    pixels[index] = uchar4(v.z,v.y,v.x,255);
+}
