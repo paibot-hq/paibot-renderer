@@ -410,7 +410,8 @@ float3 scene(float2 uv,float time,float px,float2 random,texture2d<float> atlas)
  return c;
 }
 struct Args{int w,h,samples,frame;float time,shutter,exposure,variant;};
-kernel void expose(device uchar4 *out [[buffer(0)]],constant Args& params [[buffer(1)]],texture2d<float> atlas [[texture(0)]],uint2 id [[thread_position_in_grid]]){
+kernel void expose(device uchar4 *out [[buffer(0)]],constant Args& params [[buffer(1)]],constant uint& firstRow [[buffer(2)]],texture2d<float> atlas [[texture(0)]],uint2 cell [[thread_position_in_grid]]){
+ uint2 id=cell+uint2(0,firstRow);
  float3 col=0;
  float2 seed=float2(id);
  float fit=params.w>=params.h?1.:mix(1.121,1.794,smoothstep(.034,.385,params.time*.1));

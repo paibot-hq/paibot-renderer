@@ -56,15 +56,51 @@ static id<MTLTexture> engrave(id<MTLDevice> gpu) {
 }
 static double clockNow(){return chrono::duration<double>(chrono::steady_clock::now().time_since_epoch()).count();}
 
+// The longest wait for one command buffer. A 4K --smooth band takes well under
+// a second, so reaching this means the GPU has stopped responding.
+constexpr double gpuTimeout=30;
+
+// Upper bound on pixels * samples per command buffer. A whole 4K --smooth frame
+// held the GPU for over a second with three frames queued; 1080p stays whole.
+constexpr size_t bandWork=25000000;
+
+struct Pending {
+    id<MTLCommandBuffer> cmd;
+    dispatch_semaphore_t done;
+};
+static Pending submit(id<MTLCommandBuffer> cmd) {
+    auto done=dispatch_semaphore_create(0);
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer>){dispatch_semaphore_signal(done);}];
+    [cmd commit];
+    return {cmd,done};
+}
+
+// _exit skips the atexit handlers and destructors, which could block on a stalled GPU.
+static void finish(const Pending& job, NSString* what) {
+    double start=clockNow();
+    bool late=dispatch_semaphore_wait(job.done,dispatch_time(DISPATCH_TIME_NOW,int64_t(gpuTimeout*NSEC_PER_SEC)));
+    if (!late && job.cmd.status==MTLCommandBufferStatusCompleted) return;
+    NSError *err=job.cmd.error;
+    auto detail=err ? [NSString stringWithFormat:@"%@ (%@ %ld)",err.localizedDescription,err.domain,long(err.code)] : @"none reported";
+    fprintf(stderr,"GPU %s: %s, waited %.2f s, status %lu, Metal error: %s\n",late?"timeout":"error",
+        what.UTF8String,clockNow()-start,(unsigned long)job.cmd.status,detail.UTF8String);
+    _exit(1);
+}
+
 // A fixed 10 s shot. Each worker buffer stays on the GPU until the
-// corresponding command has completed and the CPU has written its bytes.
+// corresponding commands have completed and the CPU has written its bytes.
 static void render(id<MTLDevice> gpu, int scale, int frames, bool smooth, bool vertical) {
     if (isatty(fileno(stdout))) fail(@"Pipe --frames to ffmpeg or use ./export.sh");
     int w=1920*scale, h=1080*scale;
     if (vertical) std::swap(w,h);
     int samples=smooth?(vertical ? 36:48):4;
     const double dt=10.0/frames;
-    auto queue=[gpu newCommandQueue];
+    constexpr int slots=3;
+    // Whole threadgroups (8 rows) per band.
+    int rows=std::min(h,std::max(8,int(bandWork/(size_t(w)*samples))/8*8));
+    int bands=(h+rows-1)/rows;
+    // commandBuffer blocks without a limit once the queue is full, so leave room for every band.
+    auto queue=[gpu newCommandQueueWithMaxCommandBufferCount:slots*bands+1];
     fprintf(stderr,"%s | %dx%d | %d spp\n",gpu.name.UTF8String,w,h,samples);
     NSError *err=nil;
     auto src=[NSString stringWithContentsOfFile:@"Optics-Nocturne/optics.metal" encoding:NSUTF8StringEncoding error:&err];
@@ -78,11 +114,10 @@ static void render(id<MTLDevice> gpu, int scale, int frames, bool smooth, bool v
     auto init=[queue commandBuffer];
     auto blit=[init blitCommandEncoder];
     [blit generateMipmapsForTexture:atlas];
-    [blit endEncoding];[init commit];[init waitUntilCompleted];
-    if (init.error) fail(init.error.localizedDescription);
-    constexpr int slots=3;
+    [blit endEncoding];
+    finish(submit(init),@"engraving mipmaps");
     id<MTLBuffer> images[slots];
-    id<MTLCommandBuffer> cmds[slots];
+    vector<Pending> cmds[slots];
     size_t bytes=size_t(w)*h*4;
     for(int i=0;i<slots;i++) {
           images[i]=[gpu newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -92,22 +127,28 @@ static void render(id<MTLDevice> gpu, int scale, int frames, bool smooth, bool v
     for(int i=0;i<frames+slots;i++)@autoreleasepool{
         int slot=i%slots;
         if(i>=slots){
-            [cmds[slot] waitUntilCompleted];
-            if(cmds[slot].error)fail(cmds[slot].error.localizedDescription);
-            if(fwrite(images[slot].contents,1,bytes,stdout)!=bytes) fail(@"Frame output failed");
+            for(int b=0;b<bands;b++)
+                finish(cmds[slot][b],[NSString stringWithFormat:@"frame %d, rows %d-%d",i-slots,b*rows,std::min(h,(b+1)*rows)-1]);
+            cmds[slot].clear();
+            // Flush so that a later _exit cannot cut this frame short.
+            if(fwrite(images[slot].contents,1,bytes,stdout)!=bytes || fflush(stdout)) fail(@"Frame output failed");
             if((i-slots+1)%60==0)fprintf(stderr,"%d/%d  %.2f fps\n",i-slots+1,frames,(i-slots+1)/(clockNow()-began));
         }
         if(i>=frames)continue;
         double t=dt*i;
         Args a={w,h,samples,i,float(t),float(dt*.43),1,0};
-        auto cmd=[queue commandBuffer];
-        auto enc=[cmd computeCommandEncoder];
-        if (!enc) fail(@"Compute encoder unavailable");
-        [enc setComputePipelineState:job];[enc setTexture:atlas atIndex:0];
-        [enc setBuffer:images[slot] offset:0 atIndex:0];
-        [enc setBytes:&a length:sizeof(a) atIndex:1];
-        [enc dispatchThreads:MTLSizeMake(w,h,1) threadsPerThreadgroup:MTLSizeMake(16,8,1)];
-        [enc endEncoding];[cmd commit];cmds[slot]=cmd;
+        for(uint32_t row=0;row<uint32_t(h);row+=rows){
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            if (!enc) fail(@"Compute encoder unavailable");
+            [enc setComputePipelineState:job];[enc setTexture:atlas atIndex:0];
+            [enc setBuffer:images[slot] offset:0 atIndex:0];
+            [enc setBytes:&a length:sizeof(a) atIndex:1];
+            [enc setBytes:&row length:sizeof(row) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(w,std::min(rows,h-int(row)),1) threadsPerThreadgroup:MTLSizeMake(16,8,1)];
+            [enc endEncoding];
+            cmds[slot].push_back(submit(cmd));
+        }
     }
 }
 } // namespace nocturne
