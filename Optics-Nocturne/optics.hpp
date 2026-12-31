@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <cmath>
 #include <vector>
-#include <chrono>
+#include "../gpu_wait.hpp"
 
 #pragma once
 namespace nocturne {
@@ -54,38 +54,10 @@ static id<MTLTexture> engrave(id<MTLDevice> gpu) {
     [tex replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:ink.data() bytesPerRow:w];
     return tex;
 }
-static double clockNow(){return chrono::duration<double>(chrono::steady_clock::now().time_since_epoch()).count();}
-
-// The longest wait for one command buffer. A 4K --smooth band takes well under
-// a second, so reaching this means the GPU has stopped responding.
-constexpr double gpuTimeout=30;
 
 // Upper bound on pixels * samples per command buffer. A whole 4K --smooth frame
 // held the GPU for over a second with three frames queued; 1080p stays whole.
 constexpr size_t bandWork=25000000;
-
-struct Pending {
-    id<MTLCommandBuffer> cmd;
-    dispatch_semaphore_t done;
-};
-static Pending submit(id<MTLCommandBuffer> cmd) {
-    auto done=dispatch_semaphore_create(0);
-    [cmd addCompletedHandler:^(id<MTLCommandBuffer>){dispatch_semaphore_signal(done);}];
-    [cmd commit];
-    return {cmd,done};
-}
-
-// _exit skips the atexit handlers and destructors, which could block on a stalled GPU.
-static void finish(const Pending& job, NSString* what) {
-    double start=clockNow();
-    bool late=dispatch_semaphore_wait(job.done,dispatch_time(DISPATCH_TIME_NOW,int64_t(gpuTimeout*NSEC_PER_SEC)));
-    if (!late && job.cmd.status==MTLCommandBufferStatusCompleted) return;
-    NSError *err=job.cmd.error;
-    auto detail=err ? [NSString stringWithFormat:@"%@ (%@ %ld)",err.localizedDescription,err.domain,long(err.code)] : @"none reported";
-    fprintf(stderr,"GPU %s: %s, waited %.2f s, status %lu, Metal error: %s\n",late?"timeout":"error",
-        what.UTF8String,clockNow()-start,(unsigned long)job.cmd.status,detail.UTF8String);
-    _exit(1);
-}
 
 // A fixed 10 s shot. Each worker buffer stays on the GPU until the
 // corresponding commands have completed and the CPU has written its bytes.

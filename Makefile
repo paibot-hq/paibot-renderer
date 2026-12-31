@@ -17,9 +17,9 @@ paibot-renderer-cuda: linux-cuda.o cuda_lighting.o
 	$(NVCC) $(CUDAFLAGS) $^ -lSDL2 -lGL -ltinyobjloader -o $@
 else
 CXX = /usr/bin/clang++
-FRAMEWORKS = -framework Cocoa -framework Metal -framework MetalKit -framework ModelIO -framework CoreText
+FRAMEWORKS = -framework Cocoa -framework Metal -framework MetalKit -framework ModelIO -framework CoreText -framework ImageIO -framework Accelerate
 
-paibot-renderer: main.mm Optics-Nocturne/optics.hpp Optics-Nocturne/optics.metal scene.hpp gltf.hpp liberty.hpp vendor/cgltf.h coaster.hpp train.hpp city.hpp empire.hpp projection.hpp shaders.metal city.shader
+paibot-renderer: main.mm gpu_wait.hpp hq/hq.hpp hq/textures.hpp hq/hq.metal Optics-Nocturne/optics.hpp Optics-Nocturne/optics.metal scene.hpp gltf.hpp liberty.hpp vendor/cgltf.h coaster.hpp train.hpp city.hpp empire.hpp projection.hpp shaders.metal city.shader
 	$(CXX) -std=c++17 -O3 -fobjc-arc -Wall -Wextra main.mm $(FRAMEWORKS) -o $@
 endif
 
