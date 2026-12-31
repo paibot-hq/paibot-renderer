@@ -5,7 +5,10 @@
 using namespace metal;
 using namespace metal::raytracing;
 
-// Keep these structs in step with hq.hpp.
+// TEXTURED is defined for models that come with images. Everything it guards is
+// absent for the others, so that their pictures stay the same to the last bit.
+
+// Keep these structs in step with hq.hpp and textures.hpp.
 struct Vertex { float3 position, normal; };
 
 struct Surface {
@@ -23,6 +26,26 @@ struct Globals {
 };
 
 struct Job { int row, firstSample, samples, rows; };
+
+#ifdef TEXTURED
+struct Attributes { float2 uv[2]; float4 tangent[2]; };  // tangent 1 for mirrored mappings
+
+struct MapUse {
+    int image, set, wrap;
+    float strength;
+    float4 turn;
+    float2 shift;
+};
+
+struct SurfaceMaps {
+    MapUse base, rough, normal, emission;
+    float alpha, cutoff;
+    int alphaMode, plain;  // 0 opaque, 1 mask, 2 blend
+};
+
+typedef array<texture2d<float>,96> TextureList;
+typedef array<sampler,9> SamplerList;
+#endif
 
 // Two half buffers (even and odd samples) let the filter measure the noise.
 struct Half {
@@ -477,6 +500,12 @@ struct Scene {
     device const Surface* surfaces;
     device const float4* sky;    // with cloud
     device const float4* clear;  // without
+#ifdef TEXTURED
+    device const Attributes* attributes;
+    device const SurfaceMaps* maps;
+    thread const TextureList* textures;
+    thread const SamplerList* samplers;
+#endif
 };
 
 struct Hit {
@@ -485,6 +514,10 @@ struct Hit {
     float3 point, normal, face;
     float3 start;  // where the next ray leaves from
     uint surface;
+#ifdef TEXTURED
+    uint3 corners;
+    float2 uv;
+#endif
 };
 
 static float groundDistance(float3 o, float3 d, float nearest, constant Globals& g) {
@@ -561,8 +594,141 @@ static Hit trace(thread const Scene& scene, float3 o, float3 d, float nearest, c
     // flat triangle, which would cast faceted shadows near the terminator.
     float3 lifted = hit.point-sag(hit.point,a,side)*w-sag(hit.point,b,side)*uv.x-sag(hit.point,c,side)*uv.y;
     hit.start = lifted+face*(2e-4f+hit.distance*2e-6f);
+#ifdef TEXTURED
+    hit.corners = index;
+    hit.uv = uv;
+#endif
     return hit;
 }
+
+#ifdef TEXTURED
+// ---- images
+
+// Where a ray meets a triangle, and how the texture coordinates change across
+// the width of the ray there.
+struct Spot {
+    Attributes a, b, c;
+    float3 weights;
+    float3 alongU, alongV;  // barycentric weights of b and c per unit length: dot(alongU,p), dot(alongV,p)
+    float3 wide, tall;      // the ray's footprint on the surface
+};
+
+static Spot spotAt(thread const Scene& scene, uint3 corners, float2 uv, float3 d, float width) {
+    Spot s;
+    s.a = scene.attributes[corners.x];
+    s.b = scene.attributes[corners.y];
+    s.c = scene.attributes[corners.z];
+    s.weights = float3(1-uv.x-uv.y,uv);
+    float3 p = scene.vertices[corners.x].position;
+    float3 e1 = scene.vertices[corners.y].position-p, e2 = scene.vertices[corners.z].position-p;
+    float3 n = cross(e1,e2);
+    float k = 1/max(dot(n,n),1e-30f);
+    s.alongU = cross(e2,n)*k;
+    s.alongV = cross(n,e1)*k;
+    n = unit(n);
+    float cosine = max(abs(dot(n,d)),.05f);
+    float3 x, y;
+    basis(n,x,y);
+    float3 slant = d-n*dot(d,n);
+    if (dot(slant,slant)>1e-8f) {
+        x = unit(slant);
+        y = cross(n,x);
+    }
+    s.wide = y*width;
+    s.tall = x*(width/cosine);
+    return s;
+}
+
+static float4 readMap(thread const Scene& scene, thread const Spot& s, MapUse m) {
+    float2 a = s.a.uv[m.set], b = s.b.uv[m.set], c = s.c.uv[m.set];
+    float2 e1 = b-a, e2 = c-a;
+    float2 raw = a*s.weights.x+b*s.weights.y+c*s.weights.z;
+    float2 dx = e1*dot(s.alongU,s.wide)+e2*dot(s.alongV,s.wide);
+    float2 dy = e1*dot(s.alongU,s.tall)+e2*dot(s.alongV,s.tall);
+    float2x2 turn = float2x2(float2(m.turn.x,m.turn.z),float2(m.turn.y,m.turn.w));
+    return (*scene.textures)[m.image].sample((*scene.samplers)[m.wrap],turn*raw+m.shift,gradient2d(turn*dx,turn*dy));
+}
+
+static float coverage(thread const Scene& scene, uint surface, uint3 corners, float2 uv, float3 d, float width) {
+    SurfaceMaps maps = scene.maps[surface];
+    float alpha = maps.alpha;
+    if (maps.base.image>=0) alpha *= readMap(scene,spotAt(scene,corners,uv,d,width),maps.base).w;
+    return maps.alphaMode==1 ? float(alpha>=maps.cutoff) : alpha;
+}
+
+// Colour, roughness, metal, normal and light from the images. No wear is added:
+// the images already show it.
+static Look imageLook(thread const Scene& scene, thread const Hit& hit, float3 d, float width) {
+    Surface m = scene.surfaces[hit.surface];
+    SurfaceMaps maps = scene.maps[hit.surface];
+    Spot spot = spotAt(scene,hit.corners,hit.uv,d,width);
+    Look s;
+    s.albedo = m.base.xyz;
+    s.roughness = m.base.w;
+    s.emission = m.emission.xyz;
+    s.metallic = m.emission.w;
+    s.f0 = .04f;
+    s.coat = m.coat.x;
+    s.coatAlpha = max(m.coat.y*m.coat.y,.004f);
+    s.normal = hit.normal;
+    if (maps.base.image>=0) s.albedo *= readMap(scene,spot,maps.base).xyz;
+    if (maps.emission.image>=0) s.emission *= readMap(scene,spot,maps.emission).xyz;
+    if (maps.rough.image>=0) {
+        float4 v = readMap(scene,spot,maps.rough);
+        s.roughness *= v.y;
+        s.metallic *= v.z;
+    }
+    if (maps.normal.image>=0) {
+        float3 v = readMap(scene,spot,maps.normal).xyz*(255/127.5f)-128/127.5f;
+        float size = clamp(length(v),.05f,1.f);
+        v.xy *= maps.normal.strength;
+        // Bumps too small to see make the surface look rougher instead.
+        float lost = max((1-size)/size-.008f,0.f)*maps.normal.strength*maps.normal.strength;
+        float alpha = s.roughness*s.roughness;
+        s.roughness = sqrt(sqrt(min(alpha*alpha+min(2*lost,.25f),1.f)));
+        float2x2 turn = float2x2(float2(maps.normal.turn.x,maps.normal.turn.z),float2(maps.normal.turn.y,maps.normal.turn.w));
+        int set = maps.normal.set;
+        float2 e1 = turn*(spot.b.uv[set]-spot.a.uv[set]), e2 = turn*(spot.c.uv[set]-spot.a.uv[set]);
+        int side = e1.x*e2.y-e2.x*e1.y>0 ? 1 : 0;
+        float4 t = spot.a.tangent[side]*spot.weights.x+spot.b.tangent[side]*spot.weights.y+spot.c.tangent[side]*spot.weights.z;
+        // hit.normal faces the ray. On the back of a surface the map is turned over with it.
+        Vertex a = scene.vertices[hit.corners.x], b = scene.vertices[hit.corners.y], c = scene.vertices[hit.corners.z];
+        float3 front = a.normal*spot.weights.x+b.normal*spot.weights.y+c.normal*spot.weights.z;
+        float back = dot(front,hit.normal)<0 ? -1.f : 1.f;
+        float3 n = hit.normal, x = t.xyz-n*dot(t.xyz,n);
+        if (dot(x,x)>1e-8f) {
+            x = unit(x);
+            float3 y = cross(n*back,x)*(t.w<0 ? -1.f : 1.f);
+            s.normal = unit(x*(v.x*back)+y*(v.y*back)+n*max(v.z,.02f));
+        }
+    }
+    s.albedo = min(s.albedo,1.f);
+    s.roughness = clamp(s.roughness,.05f,1.f);
+    return s;
+}
+
+// Skip what the images cut out. Partly transparent surfaces stop a ray by chance.
+static Hit traceCut(thread const Scene& scene, float3 o, float3 d, float nearest, float width, float spread,
+                    thread Random& random, constant Globals& g) {
+    Hit hit;
+    for (int layer=0;layer<64;++layer) {
+        hit = trace(scene,o,d,nearest,g);
+        if (!hit.found || hit.onGround || scene.maps[hit.surface].alphaMode==0) return hit;
+        float solid = coverage(scene,hit.surface,hit.corners,hit.uv,d,width+spread*hit.distance);
+        if (solid>=1 || (solid>0 && random.next()<solid)) return hit;
+        nearest = hit.distance*(1+2e-6f)+1e-6f;
+    }
+    hit.found = false;
+    return hit;
+}
+
+// Bright spots end where the smooth surface turns from the light, even if a
+// normal map leans towards it. This fades them out before that edge.
+static float turnedAway(float3 geometric, float3 shaded, float3 i) {
+    float x = saturate(dot(geometric,i)/max(dot(shaded,i)*dot(geometric,shaded),1e-4f));
+    return x>=1 ? 1.f : x*(1+x*(1-x));
+}
+#endif
 
 static bool blocked(thread const Scene& scene, float3 o, float3 d, float nearest, constant Globals& g) {
     if (groundDistance(o,d,nearest,g)<INFINITY) return true;
@@ -572,6 +738,17 @@ static bool blocked(thread const Scene& scene, float3 o, float3 d, float nearest
     search.accept_any_intersection(true);
     return search.intersect(ray(o,d,nearest,INFINITY),scene.shape).type!=intersection_type::none;
 }
+
+#ifdef TEXTURED
+static bool blockedCut(thread const Scene& scene, float3 o, float3 d, float nearest, float width,
+                       thread Random& random, constant Globals& g) {
+#ifdef CUTOUTS
+    return traceCut(scene,o,d,nearest,width,.015f,random,g).found;
+#else
+    return blocked(scene,o,d,nearest,g);
+#endif
+}
+#endif
 
 // ---- one light path
 
@@ -610,8 +787,16 @@ static Path follow(int2 pixel, Spread spread, thread Random& random, thread cons
     Path path = {float3(0),float3(1),float3(0),1e6f};
     float3 throughput = 1;
     float nearest = .02f;
+#ifdef TEXTURED
+    // The ray as a cone. Many samples share a pixel, so each covers part of it.
+    float width = 0, spreading = g.pixelAngle*.6f;
+#endif
     for (int bounce=0;bounce<maxBounces;++bounce) {
+#ifdef TEXTURED
+        Hit hit = traceCut(scene,o,d,nearest,width,spreading,random,g);
+#else
         Hit hit = trace(scene,o,d,nearest,g);
+#endif
         if (!hit.found) {
             float3 light;
             if (bounce==0) {
@@ -630,8 +815,14 @@ static Path follow(int2 pixel, Spread spread, thread Random& random, thread cons
             path.color += throughput*skyLookup(scene.clear,unit(float3(d.x,.035f,d.z)))*(1-clear)*.8f;
             throughput *= clear;
         }
+#ifdef TEXTURED
+        width += spreading*hit.distance;
+        Look look = hit.onGround ? groundLook(hit.point,hit.distance,-d.y,bounce==0,g) : imageLook(scene,hit,d,width);
+        spreading += .5f*look.roughness*look.roughness;
+#else
         Look look = hit.onGround ? groundLook(hit.point,hit.distance,-d.y,bounce==0,g)
                                  : subjectLook(scene.surfaces[hit.surface],hit.point,hit.normal,bounce==0);
+#endif
         if (dot(look.normal,-d)<.01f) look.normal = unit(look.normal-d*(dot(look.normal,d)+.02f));
         if (bounce==0) {
             path.albedo = look.albedo+.02f;
@@ -646,13 +837,25 @@ static Path follow(int2 pixel, Spread spread, thread Random& random, thread cons
         float3 sun = sunDirection(random,g);
         if (dot(hit.normal,sun)>0) {
             float3 f = surface.evaluate(sun).xyz;
+#ifdef TEXTURED
+            f *= turnedAway(hit.normal,look.normal,sun);
+            if (maxOf(f)>0 && !blockedCut(scene,hit.start,sun,nearest,width,random,g))
+#else
             if (maxOf(f)>0 && !blocked(scene,hit.start,sun,nearest,g))
+#endif
                 path.color += limited(throughput*f*g.sunColor.xyz,bounce ? 6 : 160);
         }
 
         float3 weight;
         float3 next = surface.sample(random,weight);
+#ifdef TEXTURED
+        // A leaning normal can send light into the surface. Losing it would leave
+        // dark specks, so it leaves on the outside instead.
+        float into = dot(next,hit.normal);
+        if (into<=0) next = unit(next-hit.normal*(2*into-1e-3f));
+#else
         if (dot(next,hit.normal)<=0) break;
+#endif
         throughput *= weight;
         if (bounce>1) {
             float keep = min(.95f,maxOf(throughput));
@@ -694,10 +897,19 @@ kernel void tracePaths(primitive_acceleration_structure shape [[buffer(0)]],
                        device const Surface* surfaces [[buffer(6)]],
                        device const float4* sky [[buffer(7)]], device const float4* clear [[buffer(8)]],
                        device Half* halves [[buffer(9)]],
+#ifdef TEXTURED
+                       device const Attributes* attributes [[buffer(10)]],
+                       device const SurfaceMaps* maps [[buffer(11)]],
+                       TextureList textures [[texture(0)]], SamplerList samplers [[sampler(0)]],
+#endif
                        uint2 id [[thread_position_in_grid]]) {
     int2 pixel(id.x,int(id.y)+job.row);
     int index = pixel.y*g.size.x+pixel.x;
+#ifdef TEXTURED
+    Scene scene = {shape,vertices,triangles,surfaceOf,surfaces,sky,clear,attributes,maps,&textures,&samplers};
+#else
     Scene scene = {shape,vertices,triangles,surfaceOf,surfaces,sky,clear};
+#endif
     float3 color[2] = {0,0}, albedo[2] = {0,0}, normal[2] = {0,0};
     float invDepth[2] = {0,0};
     for (int s=job.firstSample;s<job.firstSample+job.samples;++s) {

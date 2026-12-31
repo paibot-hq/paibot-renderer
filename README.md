@@ -20,7 +20,7 @@ The Objective-C++ backend uses Metal, MetalKit and Model I/O. On compatible Macs
 
 ### Offline path tracing • macOS / Metal
 
-`--hq` requires a Mac with Metal ray tracing support. Render the built-in knot or supply one GLB or OBJ model. GLB materials use numeric factors for base color, metalness, roughness, emission and clearcoat.
+`--hq` requires a Mac with Metal ray tracing support. Render the built-in knot or supply one GLB or OBJ model. GLB materials use the numeric factors and embedded PNG or JPEG images for base color, metalness, roughness, normals and emission. Clearcoat uses its factors only.
 
 ```sh
 bash export.sh knot.mp4 --hq
@@ -29,6 +29,8 @@ bash export.sh model.mp4 --hq model.glb --samples 64 --frames 240 --portrait --4
 ```
 
 The subject stands on wet concrete under a low evening sun, and the camera takes ten seconds for one slow oval around it. Light is path traced with up to seven bounces, filtered and graded. The same command always gives the same bytes on the same Mac.
+
+Images may use either of two sets of texture coordinates, any wrap mode and `KHR_texture_transform`. Alpha masks cut holes, and blended surfaces let light through without refraction. Occlusion images are ignored because the path tracer finds those shadows itself. Four 8K images take about 1.5 GB of GPU memory.
 
 The renderer requires `--frames N`. The exporter defaults to 600 frames (10 seconds at 60 fps). `--samples S` sets samples per pixel (default 32, even values from 2 to 1024). `--start K` begins at zero-based frame K and writes through frame N−1, keeping the original timing.
 
@@ -99,12 +101,13 @@ make
 wc -c frame.bgra
 ```
 
-One 1080p frame has 8,294,400 bytes. On a Mac, these cover the `--hq` options, the export restart and the GLB material reader:
+One 1080p frame has 8,294,400 bytes. On a Mac, these cover the `--hq` options, the export restart and GLB materials and images:
 
 ```sh
 bash tests/hq_options.sh
 bash tests/export_resume.sh
 clang++ -std=c++17 tests/glb_materials.cpp -o /tmp/glb_materials && /tmp/glb_materials
+python3 tests/hq_textures.py   # needs numpy
 ```
 
 For a Blender Workbench comparison, see [performance](docs/PERFORMANCE.md).

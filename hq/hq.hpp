@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 #include "../gltf.hpp"
 #include "../gpu_wait.hpp"
+#include "textures.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -148,6 +149,8 @@ class Renderer {
 
     id<MTLBuffer> vertices, triangles, surfaceOf, surfaces;
     id<MTLAccelerationStructure> shape;
+    Textures textures;
+    id<MTLBuffer> attributes, maps;
     id<MTLBuffer> sky, clear;
     id<MTLBuffer> halves, light, variance, smoothed, image, small[3], pixels;
     id<MTLComputePipelineState> trace, prepare, smooth, denoise, shrink, blur, develop;
@@ -252,6 +255,12 @@ class Renderer {
         surfaceOf = allocate(table.size()*sizeof(uint32_t),table.data());
         surfaces = allocate(list.size()*sizeof(Surface),list.data());
         buildShape(count);
+        if (materials.images.empty()) return;
+        double t0 = clockNow();
+        textures.load(gpu,queue,materials);
+        attributes = allocate(materials.attributes.size()*sizeof(scene::Attributes),materials.attributes.data());
+        maps = allocate(textures.surfaces.size()*sizeof(SurfaceMaps),textures.surfaces.data());
+        fprintf(stderr,"hq: %zu textures, %.0f MB, loaded in %.2f s\n",textures.list.size(),textures.bytes/1e6,clockNow()-t0);
     }
 
     void makeSky() {
@@ -291,6 +300,11 @@ class Renderer {
                 [enc setBuffer:sky offset:0 atIndex:7];
                 [enc setBuffer:clear offset:0 atIndex:8];
                 [enc setBuffer:halves offset:0 atIndex:9];
+                if (textures.list.empty()) return;
+                [enc setBuffer:attributes offset:0 atIndex:10];
+                [enc setBuffer:maps offset:0 atIndex:11];
+                [enc setTextures:textures.list.data() withRange:NSMakeRange(0,textures.list.size())];
+                [enc setSamplerStates:textures.samplers.data() withRange:NSMakeRange(0,textures.samplers.size())];
             });
         }
     }
@@ -342,7 +356,7 @@ class Renderer {
     }
 
 public:
-    Renderer(id<MTLDevice> device, NSString *dir, const Options& options) : gpu(device), opt(options) {
+    Renderer(id<MTLDevice> device, NSString *dir, const Options& options, const Materials& materials) : gpu(device), opt(options) {
         if (!gpu.supportsRaytracing) fail(@"--hq needs a GPU with Metal ray tracing");
         frame = opt.start;
         queue = [gpu newCommandQueue];
@@ -350,7 +364,13 @@ public:
         auto source = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"hq/hq.metal"]
                                                 encoding:NSUTF8StringEncoding error:&err];
         if (!source) fail(err.localizedDescription);
-        library = [gpu newLibraryWithSource:source options:nil error:&err];
+        MTLCompileOptions *compile = nil;
+        if (!materials.images.empty()) {
+            compile = [MTLCompileOptions new];
+            bool cut = std::any_of(materials.list.begin(),materials.list.end(),[](auto& m) { return m.alphaMode!=scene::Material::opaque; });
+            compile.preprocessorMacros = cut ? @{@"TEXTURED":@1,@"CUTOUTS":@1} : @{@"TEXTURED":@1};
+        }
+        library = [gpu newLibraryWithSource:source options:compile error:&err];
         if (!library) fail(err.localizedDescription);
         trace = kernel(@"tracePaths");
         prepare = kernel(@"filterPrepare");
@@ -418,6 +438,6 @@ public:
 
 static void render(id<MTLDevice> gpu, const Geometry& model, const Materials& materials, NSString *dir, const Options& opt) {
     if (isatty(fileno(stdout))) fail(@"Pipe --frames to ffmpeg or use ./export.sh");
-    Renderer(gpu,dir,opt).run(model,materials);
+    Renderer(gpu,dir,opt,materials).run(model,materials);
 }
 } // namespace hq
