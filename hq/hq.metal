@@ -264,7 +264,7 @@ static float4 treeRow(float3 d, float turn, float away, int row, constant Global
     if (high>19) return 0;
     float3 q(across,high,row*31.f);
     float leaves = fbm(q*.62f,4)-.5f, clusters = fbm(q*.21f+float3(5,2,8),3)-.5f;
-    float3 side = float3(cos(turn),0,sin(turn)), up(0,1,0), near = -unit(float3(d.x,0,d.z));
+    float3 side = float3(cos(turn),0,sin(turn)), near = -unit(float3(d.x,0,d.z));
     float3 sun(dot(g.sun.xyz,side),g.sun.y,dot(g.sun.xyz,near));
     int home = int(floor(across/spacing));
     float front = -1e9f;
@@ -290,7 +290,7 @@ static float4 treeRow(float3 d, float turn, float away, int row, constant Global
         tint = mix(tint,float3(.125f,.080f,.024f),sstep(.70f,.95f,fract(c*7.3f+a*3.1f))*.75f);
     }
     // Bushes close the row at the bottom.
-    float bush = 1.7f+3.2f*valueNoise(float3(across*.13f,row*7.f,1))+2.4f*leaves+1.6f*clusters;
+    float bush = 2.7f+3.2f*valueNoise(float3(across*.13f,row*7.f,1))+2.4f*leaves+1.6f*clusters;
     if (front<-1e8f && high<bush) {
         front = 0;
         inside = saturate((bush-high)*.5f);
@@ -357,7 +357,7 @@ struct Meadow { bool found; float distance; float3 light, albedo, normal; };
 // 0 on the slabs, 1 in the grass. The border runs in bays and islands.
 static float meadowCover(float2 p) {
     float bays = valueNoise(float3(p*.045f,51)), islands = valueNoise(float3(p*.21f,52));
-    return sstep(0,9,length(p)-68+44*(bays-.5f)+20*(islands-.5f));
+    return sstep(0,24,length(p)-62+44*(bays-.5f)+20*(islands-.5f));
 }
 
 // Height of the soil in metres above the slabs.
@@ -371,7 +371,9 @@ static float swell(float2 p) {
 static float tussocks(float2 p) {
     float stand = valueNoise(float3(p*.075f,55));
     float tuft = valueNoise(float3(p*.62f,56))*.65f+valueNoise(float3(p*1.7f,57))*.35f;
-    return .10f+(.25f+.75f*sstep(.30f,.70f,stand))*sstep(.34f,.72f,tuft)*.85f;
+    float high = .10f+(.25f+.75f*sstep(.30f,.70f,stand))*sstep(.34f,.72f,tuft)*.85f;
+    // Towards the slabs only the tallest tufts are left, then single ones.
+    return max(high-.80f*(1-meadowCover(p)),0.f);
 }
 
 struct Bush { bool grows; float2 at; float radius, height, tone; };
@@ -397,7 +399,7 @@ static float meadowSun(float3 p, constant Globals& g) {
     for (int k=0;k<4;++k) {
         float reach = .5f+.75f*k;
         float2 at = p.xz+along*reach;
-        float over = swell(at)+tussocks(at)*meadowCover(at)-(p.y+climb*reach);
+        float over = swell(at)+tussocks(at)-(p.y+climb*reach);
         open = min(open,1-sstep(-.10f,.22f,over));
     }
     for (int k=0;k<2;++k) {
@@ -473,7 +475,7 @@ static Meadow meadow(float3 o, float3 d, float limit, constant Globals& g) {
     // Then walk along the ray, in long steps where it is clear of the grass.
     // The first step is random, so that steps never show as rings.
     float shift = lattice(int3(as_type<int>(d.x),as_type<int>(d.y),as_type<int>(d.z)));
-    float before = t, soil = 0, grass = 0;
+    float before = t, soil = 0;
     bool low = false;
     float stride = 1;
     t += shift;
@@ -483,10 +485,7 @@ static Meadow meadow(float3 o, float3 d, float limit, constant Globals& g) {
         soil = swell(p.xz);
         float over = p.y-soil;
         if (over<1.0f) {
-            grass = tussocks(p.xz);
-            float cover = meadowCover(p.xz);
-            grass *= cover;
-            if (cover>.02f && over<grass) { low = true; break; }
+            if (over<tussocks(p.xz) || (soil>.03f && over<0)) { low = true; break; }
             stride = .35f+.0035f*t;
         } else stride = .35f+.0035f*t+(over-1)*9;
         before = t;
@@ -499,24 +498,23 @@ static Meadow meadow(float3 o, float3 d, float limit, constant Globals& g) {
         for (int k=0;k<4;++k) {
             float middle = (before+t)*.5f;
             float3 p = o+d*middle;
-            if (p.y<swell(p.xz)+tussocks(p.xz)*meadowCover(p.xz)) t = middle;
+            if (p.y<swell(p.xz)+tussocks(p.xz)) t = middle;
             else before = middle;
         }
         float3 p = o+d*t;
         soil = swell(p.xz);
-        grass = tussocks(p.xz);
-        float cover = meadowCover(p.xz), top = soil+grass*cover;
+        float top = soil+tussocks(p.xz);
         constexpr float w = .35f;
         float2 ax = p.xz+float2(w,0), az = p.xz+float2(0,w);
-        float2 slope(swell(ax)+tussocks(ax)*cover-top,swell(az)+tussocks(az)*cover-top);
+        float2 slope(swell(ax)+tussocks(ax)-top,swell(az)+tussocks(az)-top);
         m.normal = unit(float3(-slope.x/w,1.1f,-slope.y/w));
         float level = saturate((p.y-soil)/.95f);
         // Straw on the crowns of the tussocks, green in the hollows and in some meadows.
         float ripe = valueNoise(float3(p.xz*.030f,58)), herbs = valueNoise(float3(p.xz*.16f,59));
         float3 green = mix(float3(.048f,.068f,.026f),float3(.072f,.084f,.036f),herbs);
-        float3 straw = mix(float3(.150f,.132f,.072f),float3(.112f,.092f,.052f),herbs);
+        float3 straw = mix(float3(.126f,.128f,.080f),float3(.096f,.092f,.056f),herbs);
         m.albedo = mix(green,straw,saturate(sstep(.30f,.70f,ripe)*.75f+.55f*(level-.25f)));
-        m.albedo = mix(m.albedo,float3(.082f,.060f,.040f),.5f*sstep(.66f,.82f,herbs));
+        m.albedo = mix(m.albedo,float3(.072f,.062f,.044f),.5f*sstep(.66f,.82f,herbs));
         // Blades stand upright. They catch a low sun from any side and glow against it.
         float facing = dot(m.normal,sun);
         float through = .30f+.25f*sstep(-.2f,.9f,dot(d,sun));
@@ -529,7 +527,7 @@ static Meadow meadow(float3 o, float3 d, float limit, constant Globals& g) {
         float3 n = unit(lump/float3(hit.radius,hit.height,hit.radius));
         m.normal = unit(n+float3(clusters*1.3f,leaves*1.6f,clusters*.8f));
         m.albedo = mix(float3(.050f,.066f,.024f),float3(.088f,.082f,.030f),hit.tone);
-        m.albedo = mix(m.albedo,float3(.108f,.072f,.030f),sstep(.80f,.95f,hit.tone)*.8f);
+        m.albedo = mix(m.albedo,float3(.096f,.072f,.034f),sstep(.80f,.95f,hit.tone)*.6f);
         float facing = dot(m.normal,sun);
         float direct = saturate((facing+.3f)/1.3f)*(.55f+.9f*sstep(-.16f,.16f,leaves))+.10f;
         float open = (.35f+.65f*saturate(lump.y))*(.65f+.35f*m.normal.y)*(1+leaves);
@@ -632,7 +630,7 @@ static Look groundLook(float3 p, float3 d, float distance, bool primary, constan
     if (primary && water>0) slope += .0022f*noiseSlope(p.xz*3.1f,17)*water;
 
     // Only rays that skip the meadow see this: its average colour, without relief.
-    float field = meadowCover(p.xz);
+    float field = sstep(.25f,.65f,meadowCover(p.xz)+.7f*(mid-.5f));
     color = mix(color,float3(.088f,.082f,.036f)*(.6f+.8f*mid),field);
     s.roughness = mix(s.roughness,.95f,field);
     slope *= 1-field;
@@ -1116,7 +1114,7 @@ static Path follow(int2 pixel, Spread spread, thread Random& random, thread cons
             path.normal = look.normal;
             path.depth = hit.distance;
         }
-        clearView = look.roughness<.12f || look.coat>0;
+        clearView = bounce<2 && (look.roughness<.12f || look.coat>0);
         float3 glow = throughput*look.emission;
         path.color += bounce ? min(glow,float3(6)) : glow;
 
