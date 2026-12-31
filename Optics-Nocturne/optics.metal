@@ -185,11 +185,11 @@ float3 metalColor(Hit hit,float3 p,float3 v,float time,float pixel,texture2d<flo
     float midTick=stripe(q,64.,.021,du);
     float thinTick=stripe(q,256.,.059,du);
     if(f){
-      inkWhite=glyph(ink,TAU*off,1179,k-3.,25.8,pixel);
-      inkRed=glyph(ink,TAU*off,1372,k+3.26,25.8,pixel);
+      inkWhite=glyph(ink,TAU*off,1179,k-3.,25.8,pixel)*band(k-3.,1.8,aa);
+      inkRed=glyph(ink,TAU*off,1372,k+3.26,25.8,pixel)*band(k+3.26,1.8,aa);
       inkWhite+=max(longTick*band(k-.07,1.25,aa),max(midTick*band(k-.06,.86,aa),thinTick*band(k,.43,aa)));
     }else{
-      inkWhite=glyph(ink,TAU*off,1553,k+1.35,27.2,pixel);
+      inkWhite=glyph(ink,TAU*off,1553,k+1.35,27.2,pixel)*band(k+1.35,2.2,aa);
       inkWhite+=max(longTick*band(k-2.8,1.53,aa),max(midTick*band(k-2.3,.99,aa),thinTick*band(k-1.94,.6,aa)));
     }
     base=.0156;F=.067;gloss=.327;
@@ -305,7 +305,7 @@ float3 iris(float2 p,float aperture,float time,float aa){
  float vane=floor(oblique+.5),span=fract(oblique+.5);
  float back=band(span-.45,.389,.07);
  float rim=1.-smoothstep(.01,.029+aa,abs(fract(oblique+.5)-.045));
- float m=hash(float2(vane,21));
+ float m=hash(float2(vane-11.*floor(vane/11.),21));
  float edge=1.-smoothstep(.0,.137+aa,abs(r*poly-aperture));
  float3 blade=float3(.037,.047,.059)*(.44+.34*m+.323*span+.132*back);
  float bend=theta+acos(clamp(aperture/max(r,aperture),0.,1.));
