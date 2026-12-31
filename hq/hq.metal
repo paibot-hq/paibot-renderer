@@ -253,6 +253,61 @@ static float3 skyLookup(device const float4* table, float3 d) {
                mix(skyTexel(table,i,j+1),skyTexel(table,i+1,j+1),a),b);
 }
 
+// Angle around the horizon. The seam lies behind the camera.
+static float bearing(float3 d) { return atan2(d.x,-d.z); }
+
+// One row of trees at the given distance. Each crown is a lumpy ellipsoid that
+// takes the light on its own side. w is 0 where the row leaves a gap.
+static float4 treeRow(float3 d, float turn, float away, int row, constant Globals& g) {
+    constexpr float spacing = 7.5f;
+    float across = turn*away, high = d.y*away;  // metres on a wall at this distance
+    if (high>19) return 0;
+    float3 q(across,high,row*31.f);
+    float leaves = fbm(q*.62f,4)-.5f, clusters = fbm(q*.21f+float3(5,2,8),3)-.5f;
+    float3 side = float3(cos(turn),0,sin(turn)), up(0,1,0), near = -unit(float3(d.x,0,d.z));
+    float3 sun(dot(g.sun.xyz,side),g.sun.y,dot(g.sun.xyz,near));
+    int home = int(floor(across/spacing));
+    float front = -1e9f;
+    float3 normal = 0, tint = 0;
+    float inside = 0;
+    for (int i=home-2;i<=home+2;++i) {
+        float a = lattice(int3(i,row,41)), b = lattice(int3(i,row,42)), c = lattice(int3(i,row,43));
+        float grove = valueNoise(float3(i*.17f,row*9.f,3));
+        if (a>.35f+1.1f*grove) continue;
+        bool slim = c>.86f;
+        float height = (slim ? 11.f : 7.f)+6.5f*b*(.5f+grove);
+        float2 radius = slim ? float2(1.7f+.8f*a,height*.47f) : float2(3.6f+3.4f*c,height*.45f);
+        float2 e = float2(across-(i+.15f+.7f*b)*spacing,high-(height-radius.y))/radius;
+        float edge = dot(e,e)+leaves*1.5f+clusters*1.1f;
+        if (edge>=1) continue;
+        float depth = sqrt(1-max(edge,0.f))*radius.x+5*a;
+        if (depth<front) continue;
+        front = depth;
+        inside = 1-max(edge,0.f);
+        normal = float3(e.x,e.y,sqrt(max(1-dot(e,e),0.f)));
+        // Olive, deep green and a few that have begun to turn.
+        tint = mix(float3(.052f,.068f,.022f),float3(.030f,.052f,.026f),b);
+        tint = mix(tint,float3(.125f,.080f,.024f),sstep(.70f,.95f,fract(c*7.3f+a*3.1f))*.75f);
+    }
+    // Bushes close the row at the bottom.
+    float bush = 1.7f+3.2f*valueNoise(float3(across*.13f,row*7.f,1))+2.4f*leaves+1.6f*clusters;
+    if (front<-1e8f && high<bush) {
+        front = 0;
+        inside = saturate((bush-high)*.5f);
+        normal = unit(float3(clusters*2.5f,.75f-.25f*(bush-high),.8f));
+        tint = mix(float3(.060f,.062f,.024f),float3(.090f,.074f,.030f),valueNoise(float3(across*.06f,2,row)));
+    }
+    if (front<-1e8f) return 0;
+    normal = unit(normal+float3(clusters*1.6f,leaves*1.8f,leaves*.8f));
+    // Leaves let part of the light through, so the turned side is not black.
+    float facing = dot(normal,sun);
+    float direct = saturate((facing+.30f)/1.30f)*.95f+.30f*saturate(.5f-.5f*facing)*(1-.7f*inside);
+    direct *= sstep(-1.5f,5.5f,high+3*clusters)*(.55f+.9f*sstep(-.16f,.16f,leaves));
+    float open = (.30f+.70f*sstep(0,9,high))*(.6f+.4f*normal.y)*(.75f+1.1f*leaves);
+    float3 light = g.sunColor.xyz*direct/PI*1.6f+float3(.62f,.78f,1.f)*(1.15f*max(open,.08f));
+    return float4(tint*light,1);
+}
+
 // A distant tree line and hills in haze end the plain without a ruled horizon.
 // Behind the camera the trees stand closer and catch the sun. They are never
 // in the picture, but polished subjects need something to reflect.
@@ -262,18 +317,29 @@ static float3 addTrees(float3 d, float3 sky, device const float4* clear, constan
     float3 haze = skyLookup(clear,unit(float3(d.x,.035f,d.z)));
     float facing = dot(along,unit(float3(g.forward[0].x,0,g.forward[0].z)).xz);
     float close = sstep(.05f,-.55f,facing);
-    float hills = .006f+.026f*fbm(float3(along*2.3f,4),4);
+    float turn = bearing(d);
+    if (close<=0 && d.y<.05f) {
+        // Three rows, each deeper in the haze than the one before it.
+        constexpr float away[3] = {430,640,980}, veil[3] = {.10f,.24f,.42f};
+        for (int row=0;row<3;++row) {
+            float4 tree = treeRow(d,turn+row*1.7f,away[row],row,g);
+            if (tree.w>0) return mix(tree.xyz,haze*.92f,veil[row]);
+        }
+    }
+    float hills = .010f+.030f*fbm(float3(along*2.3f,4),4)+.0016f*fbm(float3(turn*160,1,7),3);
     float clumps = fbm(float3(along*9,9),3), crowns = fbm(float3(along*130,2),4);
     float trees = .002f+.012f*sstep(.30f,.70f,clumps)+.007f*crowns;
     trees += close*(.05f+.15f*sstep(.25f,.75f,fbm(float3(along*5,6),4)));
-    if (d.y<trees) {
+    if (close>0 && d.y<trees) {
         float3 shade = mix(float3(.026f,.028f,.015f)*luma(haze),haze,.11f);
-        if (close<=0) return shade;
         float leaves = fbm(float3(along*26,d.y*26),4);
         float3 lit = float3(.050f,.052f,.018f)*g.sunColor.xyz*(.10f+.9f*sstep(.40f,.66f,leaves));
         return mix(shade,lit,close*.8f);
     }
-    if (d.y<hills) return mix(float3(.050f,.055f,.050f)*luma(haze),haze,.62f);
+    if (d.y<hills) {
+        float woods = fbm(float3(turn*46,d.y*150,5),4);
+        return mix(mix(float3(.040f,.050f,.038f),float3(.105f,.098f,.062f),woods)*luma(haze),haze,.58f+.10f*sstep(0,.03f,d.y));
+    }
     return sky;
 }
 
@@ -292,7 +358,9 @@ static float2 slopeLayer(float2 p, float footprint, float frequency, float stren
 
 // Old concrete slabs after rain: exposed stones, cracks, damp stains and a few
 // shallow puddles. Further out they give way to a dry field.
-static Look groundLook(float3 p, float distance, float cosine, bool primary, constant Globals& g) {
+static Look groundLook(float3 p, float3 d, float distance, bool primary, constant Globals& g) {
+    float cosine = -d.y;
+    float2 along = unit(float3(d.x,0,d.z)).xz;
     Look s;
     s.emission = 0;
     s.metallic = 0;
@@ -366,7 +434,24 @@ static Look groundLook(float3 p, float distance, float cosine, bool primary, con
 
     float field = sstep(62,84,length(p.xz)+30*(broad-.5f));
     if (field>0) {
-        float3 grass = mix(float3(.046f,.060f,.022f),float3(.088f,.088f,.040f),sstep(.35f,.65f,fbm(q*.05f,4)));
+        // Dry grass up to a knee high. Look for the first tuft on the way down:
+        // at this angle the eye meets the tips of one and the shade behind it.
+        float level = 0, seen = 0;
+        float drop = max(cosine,.0025f);
+        for (int k=4;k>0 && seen==0;--k) {
+            float tall = k*.085f;
+            float2 at = p.xz-along*(tall/drop);
+            if (dot(at,at)<62*62) continue;
+            float tuft = valueNoise(float3(at*1.9f,8))*.6f+valueNoise(float3(at*.33f,4))*.55f;
+            if (tuft>.42f+.105f*k) {
+                seen = 1;
+                level = k*.25f;
+            }
+        }
+        float patches = fbm(q*.021f+float3(2,6,1),4), strips = fbm(float3(q.x*.09f+q.y*.03f,q.y*.012f,5),4);
+        float3 grass = mix(float3(.046f,.060f,.022f),float3(.112f,.104f,.052f),sstep(.38f,.62f,patches));
+        grass = mix(grass,float3(.058f,.050f,.028f),.7f*sstep(.55f,.68f,strips));
+        grass *= .50f+1.15f*level;
         color = mix(color,grass*(.6f+.8f*mid),field);
         s.roughness = mix(s.roughness,.95f,field);
         slope *= 1-field;
@@ -523,8 +608,14 @@ struct Hit {
 static float groundDistance(float3 o, float3 d, float nearest, constant Globals& g) {
     if (d.y>=0) return INFINITY;
     float t = (g.ground-o.y)/d.y;
-    // The plain stops at the trees. Beyond them it would be a bright line of haze.
-    return t>nearest && t<plainEnd ? t : INFINITY;
+    if (t<=nearest || t>=plainEnd) return INFINITY;
+    if (t>plainEnd*.6f) {
+        // The plain stops at the bushes, which stand in bays and not on a ruled line.
+        float turn = bearing(d);
+        float bay = .45f*valueNoise(float3(turn*9,1,2))+.35f*valueNoise(float3(turn*41,5,2))+.2f*valueNoise(float3(turn*190,3,2));
+        if (t>plainEnd*(.6f+.4f*bay)) return INFINITY;
+    }
+    return t;
 }
 
 // How far below the tangent plane of a vertex the flat triangle lies here.
@@ -803,6 +894,9 @@ static Path follow(int2 pixel, Spread spread, thread Random& random, thread cons
                 light = addTrees(d,addCloud(d,skyLookup(scene.clear,d),g),scene.clear,g);
                 if (dot(d,g.sun.xyz)>.99995f) light += g.sunColor.xyz*40;
                 path.color += light;
+                // Close to the field's own albedo where the two meet, so that the
+                // filter does not find an edge there.
+                path.albedo = mix(.10f,1.f,sstep(-.002f,.022f,d.y));
             } else {
                 light = addTrees(d,skyLookup(scene.sky,d),scene.clear,g);
                 path.color += limited(throughput*light,12);
@@ -817,10 +911,10 @@ static Path follow(int2 pixel, Spread spread, thread Random& random, thread cons
         }
 #ifdef TEXTURED
         width += spreading*hit.distance;
-        Look look = hit.onGround ? groundLook(hit.point,hit.distance,-d.y,bounce==0,g) : imageLook(scene,hit,d,width);
+        Look look = hit.onGround ? groundLook(hit.point,d,hit.distance,bounce==0,g) : imageLook(scene,hit,d,width);
         spreading += .5f*look.roughness*look.roughness;
 #else
-        Look look = hit.onGround ? groundLook(hit.point,hit.distance,-d.y,bounce==0,g)
+        Look look = hit.onGround ? groundLook(hit.point,d,hit.distance,bounce==0,g)
                                  : subjectLook(scene.surfaces[hit.surface],hit.point,hit.normal,bounce==0);
 #endif
         if (dot(look.normal,-d)<.01f) look.normal = unit(look.normal-d*(dot(look.normal,d)+.02f));
