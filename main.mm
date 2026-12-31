@@ -570,12 +570,21 @@ static int integerArgument(const char *value, NSString *option) {
     return number;
 }
 
+static float shareArgument(const char *value, NSString *option) {
+    char *end = nullptr;
+    float number = strtof(value,&end);
+    if (!isdigit((unsigned char)value[0]) || *end || !(number>=0 && number<=1))
+        fail([NSString stringWithFormat:@"Expected a number from 0 to 1 for %@",option]);
+    return number;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         bool gi = false, island = false;
         bool bench = false, smoke = false, plain = false, nyc = false, rt = false, photo = false, golden = false, coaster = false;
-        bool highQuality = false, hasStart = false, hasSamples = false;
+        bool highQuality = false, hasStart = false, hasSamples = false, hasPart = false;
         int frames = 0, start = 0, sampleCount = 32;
+        float low = 0, high = 1;
         bool smooth = false, portrait = false, lensShot = false;
         int scale = 1;
         NSString *obj = nil;
@@ -604,6 +613,11 @@ int main(int argc, const char **argv) {
             } else if ([arg isEqualToString:@"--start"] && i+1<argc) {
                 hasStart = true;
                 start = integerArgument(argv[++i],arg);
+            } else if ([arg isEqualToString:@"--part"] && i+2<argc) {
+                hasPart = true;
+                low = shareArgument(argv[++i],arg);
+                high = shareArgument(argv[++i],arg);
+                if (high-low<0.0499f) fail(@"--part needs LOW and HIGH at least 0.05 apart");
             } else if ([arg isEqualToString:@"--frames"] && i+1<argc) {
                 frames = integerArgument(argv[++i],arg);
                 if (frames <= 0) fail(@"Expected a positive frame count");
@@ -615,13 +629,13 @@ int main(int argc, const char **argv) {
             } else {
                 fail(@"Usage: ./paibot-renderer [model.glb | model.obj | --nyc | --photo | --coaster | --liberty | --dolly | --nocturne] "
                      "[--rt | --gi] [--plain] [--bench | --frames N [--4k] [--portrait] [--smooth] | --smoke]\n"
-                     "       ./paibot-renderer --hq --frames N [model.glb | model.obj] [--portrait] [--4k] [--samples S] [--start K]");
+                     "       ./paibot-renderer --hq --frames N [model.glb | model.obj] [--portrait] [--4k] [--samples S] [--start K] [--part LOW HIGH]");
             }
         }
-        if (!highQuality && (hasSamples || hasStart)) fail(@"--samples and --start require --hq");
+        if (!highQuality && (hasSamples || hasStart || hasPart)) fail(@"--samples, --start and --part require --hq");
         if (highQuality) {
             if (!frames || bench || smoke || plain || nyc || golden || coaster || island || photo || rt || lensShot || smooth)
-                fail(@"Use --hq --frames N [model.glb | model.obj] [--portrait] [--4k] [--samples S] [--start K]");
+                fail(@"Use --hq --frames N [model.glb | model.obj] [--portrait] [--4k] [--samples S] [--start K] [--part LOW HIGH]");
             if (start>=frames) fail(@"--start must be less than --frames");
         }
         auto gpu = MTLCreateSystemDefaultDevice();
@@ -634,7 +648,7 @@ int main(int argc, const char **argv) {
                 NSString *dir = NSProcessInfo.processInfo.arguments.firstObject.stringByDeletingLastPathComponent;
                 int w = width*scale, h = height*scale;
                 if (portrait) std::swap(w,h);
-                hq::render(gpu,geometry,materials,dir,hq::Options{w,h,frames,start,sampleCount});
+                hq::render(gpu,geometry,materials,dir,hq::Options{w,h,frames,start,sampleCount,low,high});
             } catch (const std::exception& e) { fail(@(e.what())); }
             return 0;
         }

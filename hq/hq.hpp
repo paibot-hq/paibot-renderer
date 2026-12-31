@@ -22,6 +22,8 @@ using scene::Vertex;
 struct Options {
     int width, height;
     int frames, start, samples;
+    float low = 0, high = 1;  // the part of the subject's height that fills the picture
+    bool whole() const { return low<=0 && high>=1; }
 };
 
 // Keep these structs in step with hq.metal.
@@ -83,6 +85,40 @@ struct Outline {
             rings.push_back(float2{reach[k],lo.y+height*(k+1)/count});
         }
     }
+
+    // Keep only a part of the height in the picture. The sides may be cut, so
+    // aim at what stands near the axis of the body: at the head, for example,
+    // and not halfway between the head and a raised arm.
+    void closeUp(const Geometry& model, float low, float high) {
+        float bottom = ground+height*low, top = ground+height*high;
+        struct Piece { float2 place; float area; };
+        std::vector<Piece> pieces;
+        float2 aim = {0,0};
+        double total = 0;
+        for (size_t k=0;k<model.indices.size();k+=3) {
+            float3 a = model.vertices[model.indices[k]].position;
+            float3 b = model.vertices[model.indices[k+1]].position;
+            float3 c = model.vertices[model.indices[k+2]].position, middle = (a+b+c)/3;
+            Piece piece = {middle.xz,length(cross(b-a,c-a))};
+            aim += piece.place*piece.area;
+            total += piece.area;
+            if (middle.y>=bottom && middle.y<=top) pieces.push_back(piece);
+        }
+        aim = total>0 ? aim/float(total) : float2(centre.xz);
+        float reach = (top-bottom)*0.5f;
+        for (int step=0;step<40 && !pieces.empty();++step) {
+            float2 sum = {0,0};
+            double area = 0;
+            for (auto& piece : pieces) if (length(piece.place-aim)<reach) {
+                sum += piece.place*piece.area;
+                area += piece.area;
+            }
+            if (area>0) aim = sum/float(area);
+            else reach *= 1.3f;
+        }
+        centre = {aim.x,(bottom+top)*0.5f,aim.y};
+        rings = {float2{0,bottom},float2{0,top}};
+    }
 };
 
 struct Camera {
@@ -101,7 +137,23 @@ struct Camera {
         return {target+back*reach,-back,right};
     }
 
-    Camera(const Outline& subject, int width, int height) {
+    // The distance at which the front of the subject is sharp in a close-up.
+    float frontOf(const Geometry& model) const {
+        Pose p = at(0);
+        float3 up = cross(p.right,p.forward);
+        std::vector<float> depth;
+        for (auto& v : model.vertices) {
+            float3 q = v.position-p.eye;
+            float z = dot(q,p.forward), near = 0.35f*z*tanHalf*std::min(aspect,1.f);
+            if (z>0 && dot(v.normal,p.forward)<0 && fabsf(dot(q,p.right))<near && fabsf(dot(q,up))<near) depth.push_back(z);
+        }
+        if (depth.empty()) return distance;
+        auto tenth = depth.begin()+depth.size()/10;
+        std::nth_element(depth.begin(),tenth,depth.end());
+        return *tenth;
+    }
+
+    Camera(const Outline& subject, int width, int height, float space=0.03f) {
         aspect = float(width)/height;
         // About a 75 mm lens on full frame, measured on the short side.
         tanHalf = 0.165f*(aspect<1 ? 1/aspect : 1.f);
@@ -125,8 +177,8 @@ struct Camera {
                     bottom = std::min(bottom,dot(q,up)/z);
                 }
             }
-            // Leave more room below the subject than above it, for its shadow.
-            target.y += ((top+bottom)*0.5f-0.03f)*distance*tanHalf;
+            // Leave more room below a whole subject than above it, for its shadow.
+            target.y += ((top+bottom)*0.5f-space)*distance*tanHalf;
             float fill = std::max(wide/0.80f,(top-bottom)*0.5f/0.82f);
             distance *= 1+0.8f*(fill-1);
         }
@@ -395,13 +447,14 @@ public:
         upload(model,materials);
         makeSky();
         Outline outline(model);
-        Camera camera(outline,opt.width,opt.height);
+        if (!opt.whole()) outline.closeUp(model,opt.low,opt.high);
+        Camera camera(outline,opt.width,opt.height,opt.whole() ? 0.03f : 0.f);
         globals.size = {opt.width,opt.height};
         globals.tanHalf = camera.tanHalf;
         globals.ground = outline.ground;
         globals.pixelAngle = 2*camera.tanHalf/opt.height;
         // Focus on the near side of the subject with a gentle falloff behind it.
-        globals.focus = camera.distance-0.55f*outline.radius;
+        globals.focus = opt.whole() ? camera.distance-0.55f*outline.radius : camera.frontOf(model);
         globals.aperture = 0.0030f*camera.distance;
         globals.exposure = 0.66f;
         // Half of the frame interval, but no longer than a film camera would

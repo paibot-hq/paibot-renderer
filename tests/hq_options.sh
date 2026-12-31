@@ -26,6 +26,13 @@ reject --hq --frames 2 one.obj two.glb
 reject --hq --frames 2 model.gltf
 reject --frames 2 --samples 32
 reject --frames 2 --start 0
+reject --frames 2 --part 0.5 1
+reject --hq --frames 2 --part
+reject --hq --frames 2 --part 0.5
+reject --hq --frames 2 --part 0.5 --portrait
+reject --hq --frames 2 --part 0.8 0.5
+reject --hq --frames 2 --part 0.5 0.5
+reject --hq --frames 2 --part 0.50 0.54
 reject --hq --frames 2 --portrait --4k --samples 32 --start 1 --smooth
 for option in --nyc --photo --coaster --liberty --dolly --nocturne --bench --smoke --rt --gi --smooth --plain; do
     reject "$option" --hq --frames 2
@@ -33,6 +40,10 @@ done
 for value in '' 8x -1 +2 ' 2' '2 ' 2.0 2147483648 99999999999999999999999999; do
     reject --hq --frames 20 --samples "$value"
     reject --hq --frames 20 --start "$value"
+done
+for value in '' -0.1 1.1 nan inf 0.5x ' 0.5' '0.5 ' +0.5 50%; do
+    reject --hq --frames 2 --part "$value" 1
+    reject --hq --frames 2 --part 0 "$value"
 done
 for value in 0 1 3 1023 1025 1026; do
     reject --hq --frames 2 --samples "$value"
