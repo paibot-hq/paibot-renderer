@@ -28,7 +28,7 @@ bash export.sh model.mp4 --hq model.glb --samples 64 --frames 240 --portrait --4
 ./paibot-renderer --hq --frames 600 --start 120 > tail.bgra
 ```
 
-The subject stands on wet concrete under a low evening sun, and the camera takes ten seconds for one slow oval around it. Light is path traced with up to seven bounces, filtered and graded. The same command always gives the same bytes on the same Mac.
+The subject stands on wet concrete under a low evening sun, with a meadow, bushes and trees behind it, and the camera takes ten seconds for one slow oval around it. Light is path traced with up to seven bounces, filtered and graded. The same command always gives the same bytes on the same Mac.
 
 Images may use either of two sets of texture coordinates, any wrap mode and `KHR_texture_transform`. Alpha masks cut holes, and blended surfaces let light through without refraction. Occlusion images are ignored because the path tracer finds those shadows itself. Four 8K images take about 1.5 GB of GPU memory.
 
