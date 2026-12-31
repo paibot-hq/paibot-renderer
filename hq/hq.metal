@@ -264,7 +264,7 @@ static float4 treeRow(float3 d, float turn, float away, int row, constant Global
     if (high>19) return 0;
     float3 q(across,high,row*31.f);
     float leaves = fbm(q*.62f,4)-.5f, clusters = fbm(q*.21f+float3(5,2,8),3)-.5f;
-    float3 side = float3(cos(turn),0,sin(turn)), up(0,1,0), near = -unit(float3(d.x,0,d.z));
+    float3 side = float3(cos(turn),0,sin(turn)), near = -unit(float3(d.x,0,d.z));
     float3 sun(dot(g.sun.xyz,side),g.sun.y,dot(g.sun.xyz,near));
     int home = int(floor(across/spacing));
     float front = -1e9f;
@@ -290,7 +290,7 @@ static float4 treeRow(float3 d, float turn, float away, int row, constant Global
         tint = mix(tint,float3(.125f,.080f,.024f),sstep(.70f,.95f,fract(c*7.3f+a*3.1f))*.75f);
     }
     // Bushes close the row at the bottom.
-    float bush = 1.7f+3.2f*valueNoise(float3(across*.13f,row*7.f,1))+2.4f*leaves+1.6f*clusters;
+    float bush = 2.7f+3.2f*valueNoise(float3(across*.13f,row*7.f,1))+2.4f*leaves+1.6f*clusters;
     if (front<-1e8f && high<bush) {
         front = 0;
         inside = saturate((bush-high)*.5f);
@@ -343,6 +343,210 @@ static float3 addTrees(float3 d, float3 sky, device const float4* clear, constan
     return sky;
 }
 
+// ---- the meadow
+
+// Rough grass beyond the slabs, with swells, tussocks and scattered bushes. The
+// lens blurs whatever is smaller than half a metre out there, so only shapes
+// larger than that are built. Rays that see it directly or in a mirror get it.
+// All others make do with the flat colour in groundLook.
+constant float meadowStart = 40;    // nothing grows closer to the subject
+constant float bushSpacing = 11;
+
+struct Meadow { bool found; float distance; float3 light, albedo, normal; };
+
+// 0 on the slabs, 1 in the grass. The border runs in bays and islands.
+static float meadowCover(float2 p) {
+    float bays = valueNoise(float3(p*.045f,51)), islands = valueNoise(float3(p*.21f,52));
+    return sstep(0,24,length(p)-62+44*(bays-.5f)+13*(islands-.5f));
+}
+
+// Height of the soil in metres above the slabs.
+static float swell(float2 p) {
+    float rise = sstep(66,190,length(p));
+    float wide = valueNoise(float3(p*.013f,53)), narrow = valueNoise(float3(p*.041f,54));
+    return rise*(2.1f*wide*wide+.75f*narrow);
+}
+
+// Height of the grass above the soil.
+static float tussocks(float2 p) {
+    float cover = meadowCover(p);
+    if (cover<=0) return 0;
+    float stand = valueNoise(float3(p*.075f,55));
+    float tuft = valueNoise(float3(p*.62f,56))*.65f+valueNoise(float3(p*1.7f,57))*.35f;
+    // Towards the slabs the clumps shrink to their cores and stand alone.
+    float bare = 1-cover;
+    float clump = sstep(.34f+.30f*bare,.72f+.12f*bare,tuft);
+    return .10f*cover*cover+(.25f+.75f*sstep(.30f,.70f,stand)*cover+.35f*bare)*clump*.85f*sstep(0,.12f,cover);
+}
+
+struct Bush { bool grows; float2 at; float radius, height, tone; };
+
+static Bush bushIn(int2 cell) {
+    float a = lattice(int3(cell,61)), b = lattice(int3(cell,62)), c = lattice(int3(cell,63));
+    Bush bush;
+    bush.at = (float2(cell)+.28f+.44f*float2(a,b))*bushSpacing;
+    float away = length(bush.at);
+    bush.grows = false;
+    if (away<=78) return bush;
+    // They keep together in loose groups.
+    float group = valueNoise(float3(bush.at*.019f,64));
+    bush.grows = c<1.5f*sstep(.44f,.80f,group)+.05f;
+    bush.tone = fract(c*17.3f+a*5.1f);
+    bush.height = (.8f+1.9f*b*b+.9f*bush.tone)*(.7f+.6f*group);
+    bush.radius = min(bush.height*(.75f+.6f*a),bushSpacing*.27f);
+    return bush;
+}
+
+// Share of the sun that reaches a point: tussocks and bushes cast long shadows.
+static float meadowSun(float3 p, constant Globals& g) {
+    float2 along = g.sun.xz/length(float2(g.sun.xz));
+    float climb = g.sun.y/length(float2(g.sun.xz)), open = 1;
+    for (int k=0;k<4;++k) {
+        float reach = .5f+.75f*k;
+        float2 at = p.xz+along*reach;
+        float over = swell(at)+tussocks(at)-(p.y+climb*reach);
+        open = min(open,1-sstep(-.10f,.22f,over));
+    }
+    for (int k=0;k<2;++k) {
+        int2 cell = int2(floor((p.xz+along*(k*bushSpacing*.8f))/bushSpacing));
+        Bush bush = bushIn(cell);
+        if (!bush.grows) continue;
+        float2 to = bush.at-p.xz;
+        float reach = dot(to,along), side = fabs(to.x*along.y-to.y*along.x);
+        if (reach<bush.radius*.5f) continue;
+        float high = p.y+climb*reach-swell(bush.at);
+        float2 e(side/bush.radius,high/bush.height);
+        open *= mix(.18f,1.f,sstep(.65f,1.15f,length(e)));
+    }
+    return open;
+}
+
+static float3 meadowSky(float open) { return float3(.62f,.78f,1.f)*(1.15f*open); }
+
+// Mirrors get by with coarser steps than the direct view.
+static Meadow meadow(float3 o, float3 d, float limit, float coarse, constant Globals& g) {
+    Meadow m;
+    m.found = false;
+    o.y -= g.ground;
+    limit = min(limit,plainEnd);
+    // Skip rays that pass above the tallest bushes.
+    if (o.y+d.y*70>7.6f) return m;
+    float flat = max(dot(float2(d.xz),float2(d.xz)),1e-6f);
+    float b = dot(float2(o.xz),float2(d.xz)), c = dot(float2(o.xz),float2(o.xz))-meadowStart*meadowStart;
+    float root = b*b-flat*c;
+    float t = c<0 ? (sqrt(max(root,0.f))-b)/flat : 0;
+    if (t>=limit) return m;
+
+    // Bushes first: one per square, and each stays inside its own.
+    float nearest = limit;
+    bool isBush = false;
+    Bush hit = {false,0,0,0,0};
+    float3 lump = 0;
+    {
+        float3 q = o+d*t;
+        int2 cell = int2(floor(float2(q.xz)/bushSpacing));
+        int2 way(d.x<0 ? -1 : 1,d.z<0 ? -1 : 1);
+        float2 inverse(1/(fabs(d.x)+1e-9f),1/(fabs(d.z)+1e-9f));
+        float2 part = float2(q.xz)/bushSpacing-float2(cell);
+        float2 next = float2(way.x>0 ? 1-part.x : part.x,way.y>0 ? 1-part.y : part.y)*bushSpacing*inverse+t;
+        for (int k=0;k<72;++k) {
+            float leave = min(next.x,next.y);
+            if (d.y>0 && o.y+d.y*(leave-2*bushSpacing)>7.6f) break;
+            Bush bush = bushIn(cell);
+            if (bush.grows) {
+                float3 size(bush.radius,bush.height,bush.radius);
+                float3 e = (o-float3(bush.at.x,swell(bush.at),bush.at.y))/size, f = d/size;
+                float ff = dot(f,f), middle = dot(e,f)/ff;
+                float3 closest = e-f*middle;
+                float miss = dot(closest,closest);
+                if (miss<1.6f) {
+                    // Leaves make the outline ragged.
+                    float ragged = valueNoise((o-d*middle)*.85f)-.5f;
+                    if (miss+ragged*1.1f<1.4f) ragged = ragged*.9f+.8f*(fbm((o-d*middle)*2.1f,3)-.5f);
+                    miss += ragged*1.25f;
+                    float at = -middle-sqrt(max(1-miss,0.f)/ff);
+                    if (miss<1 && at>t && at<nearest) {
+                        nearest = at;
+                        isBush = true;
+                        hit = bush;
+                        lump = e+f*at;
+                    }
+                }
+            }
+            if (leave>nearest) break;
+            if (next.x<next.y) { cell.x += way.x; next.x += bushSpacing*inverse.x; }
+            else { cell.y += way.y; next.y += bushSpacing*inverse.y; }
+        }
+    }
+
+    // Then walk along the ray, in long steps where it is clear of the grass.
+    // The first step is random, so that steps never show as rings.
+    float shift = lattice(int3(as_type<int>(d.x),as_type<int>(d.y),as_type<int>(d.z)));
+    float before = t, soil = 0;
+    bool low = false;
+    float stride = 1;
+    t += shift;
+    for (int k=0;k<110 && t<nearest;++k) {
+        float3 p = o+d*t;
+        if (d.y>=0 && p.y>3.9f) break;  // above all grass, and rising
+        soil = swell(p.xz);
+        float over = p.y-soil;
+        if (over<1.0f) {
+            if (over<tussocks(p.xz) || (soil>.03f && over<0)) { low = true; break; }
+            stride = coarse*(.35f+.0035f*t);
+        } else stride = coarse*(.35f+.0035f*t)+(over-1)*9;
+        before = t;
+        t += stride;
+    }
+    if (!low && !isBush) return m;
+    m.found = true;
+    float3 sun = g.sun.xyz;
+    if (low) {
+        for (int k=0;k<4;++k) {
+            float middle = (before+t)*.5f;
+            float3 p = o+d*middle;
+            if (p.y<swell(p.xz)+tussocks(p.xz)) t = middle;
+            else before = middle;
+        }
+        float3 p = o+d*t;
+        soil = swell(p.xz);
+        float top = soil+tussocks(p.xz);
+        constexpr float w = .35f;
+        float2 ax = p.xz+float2(w,0), az = p.xz+float2(0,w);
+        float2 slope(swell(ax)+tussocks(ax)-top,swell(az)+tussocks(az)-top);
+        m.normal = unit(float3(-slope.x/w,1.1f,-slope.y/w));
+        float level = saturate((p.y-soil)/.95f);
+        // Straw on the crowns of the tussocks, green in the hollows and in some meadows.
+        float ripe = valueNoise(float3(p.xz*.030f,58)), herbs = valueNoise(float3(p.xz*.16f,59));
+        float3 green = mix(float3(.048f,.068f,.026f),float3(.072f,.084f,.036f),herbs);
+        float3 straw = mix(float3(.126f,.128f,.080f),float3(.096f,.092f,.056f),herbs);
+        m.albedo = mix(green,straw,saturate(sstep(.30f,.70f,ripe)*.75f+.55f*(level-.25f)));
+        m.albedo = mix(m.albedo,float3(.072f,.062f,.044f),.5f*sstep(.66f,.82f,herbs));
+        // Blades stand upright. They catch a low sun from any side and glow against it.
+        float facing = dot(m.normal,sun);
+        float through = .30f+.25f*sstep(-.2f,.9f,dot(d,sun));
+        float direct = (saturate(facing)*.75f+through)*meadowSun(p,g)*(.45f+.75f*level);
+        m.light = m.albedo*(g.sunColor.xyz*direct/PI*1.25f+meadowSky(.30f+.70f*level));
+    } else {
+        t = nearest;
+        float3 p = o+d*t;
+        float leaves = fbm(p*2.1f,3)-.5f, clusters = valueNoise(p*.9f)-.5f;
+        float3 n = unit(lump/float3(hit.radius,hit.height,hit.radius));
+        m.normal = unit(n+float3(clusters*1.3f,leaves*1.6f,clusters*.8f));
+        m.albedo = mix(float3(.050f,.066f,.024f),float3(.088f,.082f,.030f),hit.tone);
+        m.albedo = mix(m.albedo,float3(.096f,.072f,.034f),sstep(.80f,.95f,hit.tone)*.6f);
+        float facing = dot(m.normal,sun);
+        float direct = saturate((facing+.3f)/1.3f)*(.55f+.9f*sstep(-.16f,.16f,leaves))+.10f;
+        float open = (.35f+.65f*saturate(lump.y))*(.65f+.35f*m.normal.y)*(1+leaves);
+        m.light = m.albedo*(g.sunColor.xyz*direct/PI*1.35f+meadowSky(open));
+    }
+    // Thin evening mist hangs low over the grass.
+    float mist = 1-exp(-t/1500);
+    m.light = mix(m.light,float3(.62f,.70f,.78f)*.9f,mist);
+    m.distance = t;
+    return m;
+}
+
 // ---- surfaces
 
 struct Look {
@@ -357,10 +561,9 @@ static float2 slopeLayer(float2 p, float footprint, float frequency, float stren
 }
 
 // Old concrete slabs after rain: exposed stones, cracks, damp stains and a few
-// shallow puddles. Further out they give way to a dry field.
+// shallow puddles. Further out they give way to the meadow.
 static Look groundLook(float3 p, float3 d, float distance, bool primary, constant Globals& g) {
     float cosine = -d.y;
-    float2 along = unit(float3(d.x,0,d.z)).xz;
     Look s;
     s.emission = 0;
     s.metallic = 0;
@@ -433,30 +636,12 @@ static Look groundLook(float3 p, float3 d, float distance, bool primary, constan
     slope *= 1-water;
     if (primary && water>0) slope += .0022f*noiseSlope(p.xz*3.1f,17)*water;
 
-    float field = sstep(62,84,length(p.xz)+30*(broad-.5f));
-    if (field>0) {
-        // Dry grass up to a knee high. Look for the first tuft on the way down:
-        // at this angle the eye meets the tips of one and the shade behind it.
-        float level = 0, seen = 0;
-        float drop = max(cosine,.0025f);
-        for (int k=4;k>0 && seen==0;--k) {
-            float tall = k*.085f;
-            float2 at = p.xz-along*(tall/drop);
-            if (dot(at,at)<62*62) continue;
-            float tuft = valueNoise(float3(at*1.9f,8))*.6f+valueNoise(float3(at*.33f,4))*.55f;
-            if (tuft>.42f+.105f*k) {
-                seen = 1;
-                level = k*.25f;
-            }
-        }
-        float patches = fbm(q*.021f+float3(2,6,1),4), strips = fbm(float3(q.x*.09f+q.y*.03f,q.y*.012f,5),4);
-        float3 grass = mix(float3(.046f,.060f,.022f),float3(.112f,.104f,.052f),sstep(.38f,.62f,patches));
-        grass = mix(grass,float3(.058f,.050f,.028f),.7f*sstep(.55f,.68f,strips));
-        grass *= .50f+1.15f*level;
-        color = mix(color,grass*(.6f+.8f*mid),field);
-        s.roughness = mix(s.roughness,.95f,field);
-        slope *= 1-field;
-    }
+    // Earth and roots where grass stands. Rays that skip the meadow see only this:
+    // its average colour, without relief.
+    float field = sstep(.03f,.14f,tussocks(p.xz));
+    color = mix(color,float3(.088f,.082f,.036f)*(.6f+.8f*mid),field);
+    s.roughness = mix(s.roughness,.95f,field);
+    slope *= 1-field;
     s.albedo = color;
     s.normal = unit(float3(-slope.x,1,-slope.y));
     return s;
@@ -879,6 +1064,7 @@ static Path follow(int2 pixel, Spread spread, thread Random& random, thread cons
     Path path = {float3(0),float3(1),float3(0),1e6f};
     float3 throughput = 1;
     float nearest = .02f;
+    bool clearView = true;  // seen directly or in a mirror
 #ifdef TEXTURED
     // The ray as a cone. Many samples share a pixel, so each covers part of it.
     float width = 0, spreading = g.pixelAngle*.6f;
@@ -889,6 +1075,18 @@ static Path follow(int2 pixel, Spread spread, thread Random& random, thread cons
 #else
         Hit hit = trace(scene,o,d,nearest,g);
 #endif
+        if (clearView) {
+            Meadow field = meadow(o,d,hit.found ? hit.distance : INFINITY,bounce ? 2.5f : 1.f,g);
+            if (field.found) {
+                path.color += bounce ? limited(throughput*field.light,12) : field.light;
+                if (bounce==0) {
+                    path.albedo = field.albedo+.02f;
+                    path.normal = field.normal;
+                    path.depth = field.distance;
+                }
+                break;
+            }
+        }
         if (!hit.found) {
             float3 light;
             if (bounce==0) {
@@ -924,6 +1122,7 @@ static Path follow(int2 pixel, Spread spread, thread Random& random, thread cons
             path.normal = look.normal;
             path.depth = hit.distance;
         }
+        clearView = bounce<2 && (look.roughness<.12f || look.coat>0);
         float3 glow = throughput*look.emission;
         path.color += bounce ? min(glow,float3(6)) : glow;
 
