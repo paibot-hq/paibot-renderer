@@ -379,7 +379,8 @@ static Look groundLook(float3 p, float3 d, float distance, bool primary, constan
     float2 edge = min(fract(tile),1-fract(tile))*slab;
     float joint = min(edge.x,edge.y)+.004f*(fine-.5f);
 
-    float3 color = float3(.180f,.184f,.172f)*(.66f+.68f*mid)*(.62f+.76f*fine);
+    // A cool grey: the low sun alone would turn a neutral one reddish brown.
+    float3 color = float3(.154f,.192f,.190f)*(.66f+.68f*mid)*(.62f+.76f*fine);
     color *= .84f+.32f*lattice(int3(id,3));
     s.roughness = .80f;
 
@@ -402,7 +403,7 @@ static Look groundLook(float3 p, float3 d, float distance, bool primary, constan
             float3 tint = mix(float3(.085f,.080f,.076f),float3(.36f,.33f,.28f),fract(c.id*37.7f));
             color = mix(color,tint,stone*.62f);
             slope += c.toFirst*(stone*.30f);
-            color *= 1-.34f*seen*worn*sstep(.40f,.62f,c.first);
+            color *= 1-.16f*seen*worn*sstep(.40f,.62f,c.first);
         }
     }
     // Long cracks that wander between the joints, only in some slabs.

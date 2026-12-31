@@ -27,6 +27,12 @@ reject --hq --frames 2 model.gltf
 reject --frames 2 --samples 32
 reject --frames 2 --start 0
 reject --frames 2 --part 0.5 1
+reject --frames 2 --turn 90
+reject --hq --frames 2 --turn
+reject --hq --frames 2 --turn --portrait
+for value in '' x 90x ' 90' +90 361 -361 nan inf 90deg --90; do
+    reject --hq --frames 2 --turn "$value"
+done
 reject --hq --frames 2 --part
 reject --hq --frames 2 --part 0.5
 reject --hq --frames 2 --part 0.5 --portrait

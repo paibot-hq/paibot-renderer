@@ -23,6 +23,7 @@ struct Options {
     int width, height;
     int frames, start, samples;
     float low = 0, high = 1;  // the part of the subject's height that fills the picture
+    float turn = 0;           // degrees around the vertical axis, counter-clockwise from above
     bool whole() const { return low<=0 && high>=1; }
 };
 
@@ -89,7 +90,8 @@ struct Outline {
     // Keep only a part of the height in the picture. The sides may be cut, so
     // aim at what stands near the axis of the body: at the head, for example,
     // and not halfway between the head and a raised arm.
-    void closeUp(const Geometry& model, float low, float high) {
+    // If the part reaches the top of the subject, its tip stays in the picture too.
+    void closeUp(const Geometry& model, float low, float high, float aspect, float azimuth) {
         float bottom = ground+height*low, top = ground+height*high;
         struct Piece { float2 place; float area; };
         std::vector<Piece> pieces;
@@ -102,19 +104,32 @@ struct Outline {
             Piece piece = {middle.xz,length(cross(b-a,c-a))};
             aim += piece.place*piece.area;
             total += piece.area;
-            if (middle.y>=bottom && middle.y<=top) pieces.push_back(piece);
+            // Shoulders at the lower edge would pull the aim away from a head.
+            if (fabsf(middle.y-(bottom+top)*0.5f)<=(top-bottom)*0.25f) pieces.push_back(piece);
         }
         aim = total>0 ? aim/float(total) : float2(centre.xz);
-        float reach = (top-bottom)*0.5f;
+        // Compare places as the camera sees them, from left to right.
+        float2 right = {cosf(azimuth),-sinf(azimuth)};
+        float visible = (top-bottom)*0.5f/0.82f*aspect, reach = 0.8f*visible;
         for (int step=0;step<40 && !pieces.empty();++step) {
             float2 sum = {0,0};
             double area = 0;
-            for (auto& piece : pieces) if (length(piece.place-aim)<reach) {
+            for (auto& piece : pieces) if (fabsf(dot(piece.place-aim,right))<reach) {
                 sum += piece.place*piece.area;
                 area += piece.area;
             }
             if (area>0) aim = sum/float(area);
             else reach *= 1.3f;
+        }
+        if (high>=1) {
+            float2 tip = {0,0};
+            int count = 0;
+            for (auto& v : model.vertices) if (v.position.y>ground+height*0.97f) {
+                tip += v.position.xz;
+                ++count;
+            }
+            float room = 0.70f*visible, away = dot(tip/float(count)-aim,right);
+            aim += right*(away-std::clamp(away,-room,room));
         }
         centre = {aim.x,(bottom+top)*0.5f,aim.y};
         rings = {float2{0,bottom},float2{0,top}};
@@ -447,7 +462,7 @@ public:
         upload(model,materials);
         makeSky();
         Outline outline(model);
-        if (!opt.whole()) outline.closeUp(model,opt.low,opt.high);
+        if (!opt.whole()) outline.closeUp(model,opt.low,opt.high,float(opt.width)/opt.height,Camera::azimuth);
         Camera camera(outline,opt.width,opt.height,opt.whole() ? 0.03f : 0.f);
         globals.size = {opt.width,opt.height};
         globals.tanHalf = camera.tanHalf;
@@ -489,8 +504,19 @@ public:
     }
 };
 
-static void render(id<MTLDevice> gpu, const Geometry& model, const Materials& materials, NSString *dir, const Options& opt) {
+static void turnModel(Geometry& model, Materials& materials, float degrees) {
+    float a = degrees*float(M_PI)/180, c = cosf(a), s = sinf(a);
+    auto turned = [&](float3 v) { return float3{c*v.x+s*v.z,v.y,c*v.z-s*v.x}; };
+    for (auto& v : model.vertices) {
+        v.position = turned(v.position);
+        v.normal = turned(v.normal);
+    }
+    for (auto& v : materials.attributes) for (auto& t : v.tangent) t = simd_make_float4(turned(t.xyz),t.w);
+}
+
+static void render(id<MTLDevice> gpu, Geometry& model, Materials& materials, NSString *dir, const Options& opt) {
     if (isatty(fileno(stdout))) fail(@"Pipe --frames to ffmpeg or use ./export.sh");
+    if (opt.turn!=0) turnModel(model,materials,opt.turn);
     Renderer(gpu,dir,opt,materials).run(model,materials);
 }
 } // namespace hq

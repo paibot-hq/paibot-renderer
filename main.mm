@@ -578,13 +578,22 @@ static float shareArgument(const char *value, NSString *option) {
     return number;
 }
 
+static float angleArgument(const char *value, NSString *option) {
+    char *end = nullptr;
+    float number = strtof(value,&end);
+    const char *digits = value+(value[0]=='-');
+    if (!isdigit((unsigned char)digits[0]) || *end || !(fabsf(number)<=360))
+        fail([NSString stringWithFormat:@"Expected degrees from -360 to 360 for %@",option]);
+    return number;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         bool gi = false, island = false;
         bool bench = false, smoke = false, plain = false, nyc = false, rt = false, photo = false, golden = false, coaster = false;
-        bool highQuality = false, hasStart = false, hasSamples = false, hasPart = false;
+        bool highQuality = false, hasStart = false, hasSamples = false, hasPart = false, hasTurn = false;
         int frames = 0, start = 0, sampleCount = 32;
-        float low = 0, high = 1;
+        float low = 0, high = 1, turn = 0;
         bool smooth = false, portrait = false, lensShot = false;
         int scale = 1;
         NSString *obj = nil;
@@ -618,6 +627,9 @@ int main(int argc, const char **argv) {
                 low = shareArgument(argv[++i],arg);
                 high = shareArgument(argv[++i],arg);
                 if (high-low<0.0499f) fail(@"--part needs LOW and HIGH at least 0.05 apart");
+            } else if ([arg isEqualToString:@"--turn"] && i+1<argc) {
+                hasTurn = true;
+                turn = angleArgument(argv[++i],arg);
             } else if ([arg isEqualToString:@"--frames"] && i+1<argc) {
                 frames = integerArgument(argv[++i],arg);
                 if (frames <= 0) fail(@"Expected a positive frame count");
@@ -629,13 +641,13 @@ int main(int argc, const char **argv) {
             } else {
                 fail(@"Usage: ./paibot-renderer [model.glb | model.obj | --nyc | --photo | --coaster | --liberty | --dolly | --nocturne] "
                      "[--rt | --gi] [--plain] [--bench | --frames N [--4k] [--portrait] [--smooth] | --smoke]\n"
-                     "       ./paibot-renderer --hq --frames N [model.glb | model.obj] [--portrait] [--4k] [--samples S] [--start K] [--part LOW HIGH]");
+                     "       ./paibot-renderer --hq --frames N [model.glb | model.obj] [--portrait] [--4k] [--samples S] [--start K] [--part LOW HIGH] [--turn DEGREES]");
             }
         }
-        if (!highQuality && (hasSamples || hasStart || hasPart)) fail(@"--samples, --start and --part require --hq");
+        if (!highQuality && (hasSamples || hasStart || hasPart || hasTurn)) fail(@"--samples, --start, --part and --turn require --hq");
         if (highQuality) {
             if (!frames || bench || smoke || plain || nyc || golden || coaster || island || photo || rt || lensShot || smooth)
-                fail(@"Use --hq --frames N [model.glb | model.obj] [--portrait] [--4k] [--samples S] [--start K] [--part LOW HIGH]");
+                fail(@"Use --hq --frames N [model.glb | model.obj] [--portrait] [--4k] [--samples S] [--start K] [--part LOW HIGH] [--turn DEGREES]");
             if (start>=frames) fail(@"--start must be less than --frames");
         }
         auto gpu = MTLCreateSystemDefaultDevice();
@@ -648,7 +660,7 @@ int main(int argc, const char **argv) {
                 NSString *dir = NSProcessInfo.processInfo.arguments.firstObject.stringByDeletingLastPathComponent;
                 int w = width*scale, h = height*scale;
                 if (portrait) std::swap(w,h);
-                hq::render(gpu,geometry,materials,dir,hq::Options{w,h,frames,start,sampleCount,low,high});
+                hq::render(gpu,geometry,materials,dir,hq::Options{w,h,frames,start,sampleCount,low,high,turn});
             } catch (const std::exception& e) { fail(@(e.what())); }
             return 0;
         }
