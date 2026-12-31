@@ -357,7 +357,7 @@ struct Meadow { bool found; float distance; float3 light, albedo, normal; };
 // 0 on the slabs, 1 in the grass. The border runs in bays and islands.
 static float meadowCover(float2 p) {
     float bays = valueNoise(float3(p*.045f,51)), islands = valueNoise(float3(p*.21f,52));
-    return sstep(0,24,length(p)-62+44*(bays-.5f)+20*(islands-.5f));
+    return sstep(0,24,length(p)-62+44*(bays-.5f)+13*(islands-.5f));
 }
 
 // Height of the soil in metres above the slabs.
@@ -369,11 +369,14 @@ static float swell(float2 p) {
 
 // Height of the grass above the soil.
 static float tussocks(float2 p) {
+    float cover = meadowCover(p);
+    if (cover<=0) return 0;
     float stand = valueNoise(float3(p*.075f,55));
     float tuft = valueNoise(float3(p*.62f,56))*.65f+valueNoise(float3(p*1.7f,57))*.35f;
-    float high = .10f+(.25f+.75f*sstep(.30f,.70f,stand))*sstep(.34f,.72f,tuft)*.85f;
-    // Towards the slabs only the tallest tufts are left, then single ones.
-    return max(high-.80f*(1-meadowCover(p)),0.f);
+    // Towards the slabs the clumps shrink to their cores and stand alone.
+    float bare = 1-cover;
+    float clump = sstep(.34f+.30f*bare,.72f+.12f*bare,tuft);
+    return .10f*cover*cover+(.25f+.75f*sstep(.30f,.70f,stand)*cover+.35f*bare)*clump*.85f*sstep(0,.12f,cover);
 }
 
 struct Bush { bool grows; float2 at; float radius, height, tone; };
@@ -383,9 +386,11 @@ static Bush bushIn(int2 cell) {
     Bush bush;
     bush.at = (float2(cell)+.28f+.44f*float2(a,b))*bushSpacing;
     float away = length(bush.at);
+    bush.grows = false;
+    if (away<=78) return bush;
     // They keep together in loose groups.
     float group = valueNoise(float3(bush.at*.019f,64));
-    bush.grows = c<1.5f*sstep(.44f,.80f,group)+.05f && away>78;
+    bush.grows = c<1.5f*sstep(.44f,.80f,group)+.05f;
     bush.tone = fract(c*17.3f+a*5.1f);
     bush.height = (.8f+1.9f*b*b+.9f*bush.tone)*(.7f+.6f*group);
     bush.radius = min(bush.height*(.75f+.6f*a),bushSpacing*.27f);
@@ -418,7 +423,8 @@ static float meadowSun(float3 p, constant Globals& g) {
 
 static float3 meadowSky(float open) { return float3(.62f,.78f,1.f)*(1.15f*open); }
 
-static Meadow meadow(float3 o, float3 d, float limit, constant Globals& g) {
+// Mirrors get by with coarser steps than the direct view.
+static Meadow meadow(float3 o, float3 d, float limit, float coarse, constant Globals& g) {
     Meadow m;
     m.found = false;
     o.y -= g.ground;
@@ -444,6 +450,8 @@ static Meadow meadow(float3 o, float3 d, float limit, constant Globals& g) {
         float2 part = float2(q.xz)/bushSpacing-float2(cell);
         float2 next = float2(way.x>0 ? 1-part.x : part.x,way.y>0 ? 1-part.y : part.y)*bushSpacing*inverse+t;
         for (int k=0;k<72;++k) {
+            float leave = min(next.x,next.y);
+            if (d.y>0 && o.y+d.y*(leave-2*bushSpacing)>7.6f) break;
             Bush bush = bushIn(cell);
             if (bush.grows) {
                 float3 size(bush.radius,bush.height,bush.radius);
@@ -465,8 +473,7 @@ static Meadow meadow(float3 o, float3 d, float limit, constant Globals& g) {
                     }
                 }
             }
-            float reach = min(next.x,next.y);
-            if (reach>nearest) break;
+            if (leave>nearest) break;
             if (next.x<next.y) { cell.x += way.x; next.x += bushSpacing*inverse.x; }
             else { cell.y += way.y; next.y += bushSpacing*inverse.y; }
         }
@@ -486,8 +493,8 @@ static Meadow meadow(float3 o, float3 d, float limit, constant Globals& g) {
         float over = p.y-soil;
         if (over<1.0f) {
             if (over<tussocks(p.xz) || (soil>.03f && over<0)) { low = true; break; }
-            stride = .35f+.0035f*t;
-        } else stride = .35f+.0035f*t+(over-1)*9;
+            stride = coarse*(.35f+.0035f*t);
+        } else stride = coarse*(.35f+.0035f*t)+(over-1)*9;
         before = t;
         t += stride;
     }
@@ -629,8 +636,9 @@ static Look groundLook(float3 p, float3 d, float distance, bool primary, constan
     slope *= 1-water;
     if (primary && water>0) slope += .0022f*noiseSlope(p.xz*3.1f,17)*water;
 
-    // Only rays that skip the meadow see this: its average colour, without relief.
-    float field = sstep(.25f,.65f,meadowCover(p.xz)+.7f*(mid-.5f));
+    // Earth and roots where grass stands. Rays that skip the meadow see only this:
+    // its average colour, without relief.
+    float field = sstep(.03f,.14f,tussocks(p.xz));
     color = mix(color,float3(.088f,.082f,.036f)*(.6f+.8f*mid),field);
     s.roughness = mix(s.roughness,.95f,field);
     slope *= 1-field;
@@ -1068,7 +1076,7 @@ static Path follow(int2 pixel, Spread spread, thread Random& random, thread cons
         Hit hit = trace(scene,o,d,nearest,g);
 #endif
         if (clearView) {
-            Meadow field = meadow(o,d,hit.found ? hit.distance : INFINITY,g);
+            Meadow field = meadow(o,d,hit.found ? hit.distance : INFINITY,bounce ? 2.5f : 1.f,g);
             if (field.found) {
                 path.color += bounce ? limited(throughput*field.light,12) : field.light;
                 if (bounce==0) {
