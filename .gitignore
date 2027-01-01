@@ -9,3 +9,6 @@
 *.glb
 .DS_Store
 __pycache__/
+paibot-city-hq
+paibot-city-hq-cpu
+*.frames/

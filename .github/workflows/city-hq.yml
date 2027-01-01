@@ -1,0 +1,27 @@
+name: city-hq
+on:
+  push:
+    branches: [city-hq]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  metal:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build
+        run: make city-hq city-hq-cpu
+      - name: What this Mac can do
+        run: ./paibot-city-hq --check
+      - name: Small street, chip against processor
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v"
+          source "$RUNNER_TEMP/v/bin/activate"
+          pip install -q numpy
+          bash tests/city_hq.sh ./paibot-city-hq "$RUNNER_TEMP/t"
+      - name: The other views still build
+        run: make paibot-renderer

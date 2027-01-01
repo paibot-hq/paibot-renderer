@@ -32,5 +32,22 @@ bench: paibot-renderer
 .PHONY: run bench
 
 clean:
-	rm -f paibot-renderer paibot-renderer-cuda linux-cuda.o cuda_lighting.o
+	rm -f paibot-renderer paibot-renderer-cuda linux-cuda.o cuda_lighting.o paibot-city-hq paibot-city-hq-cpu
 .PHONY: clean cuda
+
+# --city-hq: a program of its own, so the other views need nothing new.
+CITY_HQ = $(wildcard city-hq/*.h city-hq/*.hpp)
+city-hq: paibot-city-hq
+city-hq-cpu: paibot-city-hq-cpu
+
+ifeq ($(shell uname -s),Linux)
+paibot-city-hq: city-hq/cuda.cu $(CITY_HQ)
+	$(NVCC) -std=c++17 -O3 $(CUDAFLAGS) $< -ldl -lpthread -o $@
+else
+paibot-city-hq: city-hq/metal.mm city-hq/trace.metal $(CITY_HQ)
+	$(CXX) -std=c++17 -O3 -fobjc-arc -Wall -Wextra $< -framework Foundation -framework Metal -o $@
+endif
+
+paibot-city-hq-cpu: city-hq/cpu.cpp $(CITY_HQ)
+	$(CXX) -std=c++17 -O3 -Wall -Wextra $< -ldl -lpthread -o $@
+.PHONY: city-hq city-hq-cpu

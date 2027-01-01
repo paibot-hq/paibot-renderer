@@ -36,6 +36,18 @@ The renderer requires `--frames N`. The exporter defaults to 600 frames (10 seco
 
 On a GPU timeout or error, the renderer prints `hq: resume at frame K` to stderr and exits with code 3. The exporter restarts at K and keeps the same FFmpeg process open. Three consecutive failures at the same frame, a missing or invalid resume index, or any other renderer error leave the export incomplete.
 
+### City path tracing • macOS / Metal and Linux / CUDA
+
+`--city-hq` draws a prepared city file with cameras, a ride car and moving traffic. Materials, sky, bounces and random numbers are written once in `city-hq/trace.h` and shared by Metal, CUDA and a slow processor version used for checks. City files are not part of this repository. Open Image Denoise 2 is needed; give its library with `--oidn` if it is not found.
+
+```sh
+bash export.sh ride.mp4 --city-hq scene.dmp --cameras cameras.bin --cars cars.npy --exposure exposure.npy --frames 1800 --start 600
+bash export.sh ride.mp4 --city-hq film.txt --frames 1800
+make city-hq city-hq-cpu && bash tests/city_hq.sh ./paibot-city-hq /tmp/city-hq-test
+```
+
+Finished pictures are kept in `ride.mp4.frames`. Run the same command again to continue. Each line of a film list holds the first frame, the samples, and the scene, camera, car and exposure files (`-` for none).
+
 ### NOCTURNE • macOS / Metal
 
 A ten-second camera-lens study. Render from the project root, with no city assets. A Metal compute kernel traces the glass interfaces and animates the iris. Portrait gets its own camera framing. The exporter writes silent video.

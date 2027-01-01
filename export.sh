@@ -8,6 +8,9 @@ if [[ -e "$out" ]]; then
     exit 1
 fi
 shift $(( $# > 0 ? 1 : 0 ))
+for option in "$@"; do
+    if [[ "$option" == --city-hq ]]; then exec bash city-hq/export.sh "$out" "$@"; fi
+done
 size=1920x1080
 frames=600
 portrait=0
